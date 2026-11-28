@@ -1003,6 +1003,40 @@ func (s *appServerSession) RefreshCapabilityAuthority(fresh core.SessionRuntime)
 	return nil
 }
 
+// RotateCapabilityTokens renews the credentials of the running task. Each credential is
+// replaced only when the turn already holds one; nothing else about the turn changes.
+func (s *appServerSession) RotateCapabilityTokens(fresh core.SessionRuntime) error {
+	if !s.alive.Load() {
+		return fmt.Errorf("session is closed")
+	}
+	s.runtimeMu.Lock()
+	defer s.runtimeMu.Unlock()
+	runtime := s.runtime
+	taskID := strings.TrimSpace(fresh.TaskID)
+	if taskID == "" || taskID != strings.TrimSpace(runtime.TaskID) ||
+		fresh.WorkspaceID != runtime.WorkspaceID || fresh.BrandID != runtime.BrandID {
+		return fmt.Errorf("authority belongs to another task")
+	}
+	rotate := func(current *string, next string) {
+		if strings.TrimSpace(*current) != "" && strings.TrimSpace(next) != "" {
+			*current = next
+		}
+	}
+	rotate(&runtime.MachineCapabilityToken, fresh.MachineCapabilityToken)
+	rotate(&runtime.ImageCapabilityToken, fresh.ImageCapabilityToken)
+	rotate(&runtime.DocumentCapabilityToken, fresh.DocumentCapabilityToken)
+	rotate(&runtime.EmployeeCommandCapabilityToken, fresh.EmployeeCommandCapabilityToken)
+	rotate(&runtime.ProductUpdateCapabilityToken, fresh.ProductUpdateCapabilityToken)
+	rotate(&runtime.TaskAuthorityEnvelopeB64, fresh.TaskAuthorityEnvelopeB64)
+	envFile, err := s.writeSessionRuntime(runtime)
+	if err != nil {
+		return err
+	}
+	s.taskRuntimeEnvFile = envFile
+	s.runtime = runtime
+	return nil
+}
+
 func (s *appServerSession) currentTaskRuntimeEnvFile() string {
 	s.runtimeMu.RLock()
 	defer s.runtimeMu.RUnlock()

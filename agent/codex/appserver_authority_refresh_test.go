@@ -66,3 +66,30 @@ func TestRefreshCapabilityAuthorityRefusesAnotherTasksCredentials(t *testing.T) 
 		t.Fatal("a refused refresh must keep the current credentials")
 	}
 }
+
+func TestRotateCapabilityTokensRenewsOnlyCredentialsTheTurnAlreadyHolds(t *testing.T) {
+	s := pausedTurnSession(t)
+	s.runtime.CmoAPI = ""
+	if err := s.RotateCapabilityTokens(core.SessionRuntime{
+		TaskID: "cmsg-1", WorkspaceID: "w", BrandID: "b",
+		ImageCapabilityToken: "new-image", EmployeeCommandCapabilityToken: "new-employee",
+		MachineCapabilityToken: "added-machine", ProductUpdateCapabilityToken: "added-product",
+		CmoAPI: "https://cmo.example", EmployeeID: "other-employee",
+	}); err != nil {
+		t.Fatalf("RotateCapabilityTokens: %v", err)
+	}
+	if s.runtime.ImageCapabilityToken != "new-image" || s.runtime.EmployeeCommandCapabilityToken != "new-employee" {
+		t.Fatal("held credentials must be renewed")
+	}
+	if s.runtime.MachineCapabilityToken != "" || s.runtime.ProductUpdateCapabilityToken != "" ||
+		s.runtime.CmoAPI != "" || s.runtime.EmployeeID != "" {
+		t.Fatalf("a rotation must not add authority the turn did not start with: %#v", s.runtime)
+	}
+	body, _ := os.ReadFile(s.taskRuntimeEnvFile)
+	if strings.Contains(string(body), "old-") || strings.Contains(string(body), "added-") {
+		t.Fatalf("runtime file = %q", body)
+	}
+	if err := s.RotateCapabilityTokens(core.SessionRuntime{TaskID: "cmsg-other", WorkspaceID: "w", BrandID: "b", ImageCapabilityToken: "x"}); err == nil {
+		t.Fatal("another task's credentials must be refused")
+	}
+}

@@ -106,3 +106,64 @@ func (a *bridgeAdapter) handleSteer(raw []byte) {
 		return
 	}
 }
+
+type bridgeRotateAuthority struct {
+	Type       string          `json:"type"`
+	SessionKey string          `json:"session_key"`
+	ReplyCtx   string          `json:"reply_ctx"`
+	Runtime    *SessionRuntime `json:"runtime"`
+}
+
+// rotationTarget is the running turn the control plane addressed by session and reply context.
+func (e *Engine) rotationTarget(sessionKey, replyCtx string) CapabilityTokenRotator {
+	e.interactiveMu.Lock()
+	states := make([]*interactiveState, 0, len(e.interactiveStates))
+	for _, state := range e.interactiveStates {
+		states = append(states, state)
+	}
+	e.interactiveMu.Unlock()
+	for _, state := range states {
+		state.mu.Lock()
+		rc, ok := state.replyCtx.(*bridgeReplyCtx)
+		rotator, supported := state.agentSession.(CapabilityTokenRotator)
+		match := ok && supported && !state.stopped && rc.SessionKey == sessionKey && rc.ReplyCtx == replyCtx
+		state.mu.Unlock()
+		if match {
+			return rotator
+		}
+	}
+	return nil
+}
+
+func (bs *BridgeServer) rotateAuthority(r bridgeRotateAuthority) string {
+	if r.SessionKey == "" || r.ReplyCtx == "" || r.Runtime == nil {
+		return "REJECTED"
+	}
+	runtime := normalizeSessionRuntime(*r.Runtime)
+	bs.enginesMu.RLock()
+	refs := make([]*bridgeEngineRef, 0, len(bs.engines))
+	for _, ref := range bs.engines {
+		refs = append(refs, ref)
+	}
+	bs.enginesMu.RUnlock()
+	for _, ref := range refs {
+		if target := ref.engine.rotationTarget(r.SessionKey, r.ReplyCtx); target != nil {
+			if err := target.RotateCapabilityTokens(runtime); err != nil {
+				slog.Warn("bridge: credential rotation rejected", "session_key", r.SessionKey, "error", err)
+				return "REJECTED"
+			}
+			return "ROTATED"
+		}
+	}
+	// The turn already ended (or runs on another process); nothing holds the old credentials here.
+	return "NOT_RUNNING"
+}
+
+func (a *bridgeAdapter) handleRotateAuthority(raw []byte) {
+	var r bridgeRotateAuthority
+	if json.Unmarshal(raw, &r) != nil {
+		return
+	}
+	status := a.server.rotateAuthority(r)
+	slog.Debug("bridge: credential rotation", "session_key", r.SessionKey, "reply_ctx", r.ReplyCtx, "status", status)
+}
