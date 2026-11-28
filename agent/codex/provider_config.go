@@ -220,7 +220,8 @@ func extractTrustOnly(config string) string {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "[") {
 			inSharedSection = trimmed == "[model_providers]" || trimmed == "[permissions]" ||
-				strings.HasPrefix(trimmed, "[model_providers.") || strings.HasPrefix(trimmed, "[permissions.")
+				strings.HasPrefix(trimmed, "[model_providers.") || strings.HasPrefix(trimmed, "[permissions.") ||
+				strings.HasPrefix(trimmed, "[mcp_servers."+desktopMCPServerPrefix)
 			if inSharedSection {
 				continue
 			}
@@ -246,8 +247,10 @@ func extractTrustOnly(config string) string {
 }
 
 // extractProviderConfig extracts the host-managed runtime config: provider keys,
-// fixed permission selection, [model_providers.*], and [permissions.*]. Project
-// trust entries remain private to each workspace.
+// fixed permission selection, [model_providers.*], [permissions.*] and the
+// desktop app's own MCP servers ([mcp_servers.tomako_desktop_*], e.g. computer
+// control on a user's Mac). Other MCP servers and project trust entries remain
+// private to each workspace, so cloud hosts inherit exactly what they did.
 func extractProviderConfig(config string) string {
 	var b strings.Builder
 	lines := strings.Split(config, "\n")
@@ -258,7 +261,8 @@ func extractProviderConfig(config string) string {
 		if strings.HasPrefix(trimmed, "[") {
 			seenSection = true
 			inSharedSection = trimmed == "[model_providers]" || trimmed == "[permissions]" ||
-				strings.HasPrefix(trimmed, "[model_providers.") || strings.HasPrefix(trimmed, "[permissions.")
+				strings.HasPrefix(trimmed, "[model_providers.") || strings.HasPrefix(trimmed, "[permissions.") ||
+				strings.HasPrefix(trimmed, "[mcp_servers."+desktopMCPServerPrefix)
 		}
 		switch {
 		case inSharedSection:

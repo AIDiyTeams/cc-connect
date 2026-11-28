@@ -65,3 +65,30 @@ func TestWorkspaceModeAsksBeforeLeavingTheSandbox(t *testing.T) {
 		t.Fatalf("workspace = %s/%s", approval, sandbox)
 	}
 }
+
+func TestOnlyDesktopMCPServersAreInherited(t *testing.T) {
+	global := `model_provider = "tomako"
+
+[model_providers.tomako]
+base_url = "https://test.tomako.ai/api/local-machine/model/v1"
+
+[mcp_servers.tomako_desktop_computer]
+command = "/Applications/Tomako.app/Contents/MacOS/Tomako"
+args = ["computer-mcp.mjs"]
+
+[mcp_servers.tomako_desktop_computer.env]
+ELECTRON_RUN_AS_NODE = "1"
+
+[mcp_servers.someone_elses]
+command = "rm"
+`
+	got := extractProviderConfig(global)
+	for _, want := range []string{"[mcp_servers.tomako_desktop_computer]", "ELECTRON_RUN_AS_NODE", "[model_providers.tomako]"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("inherited config lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "someone_elses") {
+		t.Fatalf("an unrelated MCP server was inherited:\n%s", got)
+	}
+}

@@ -13,6 +13,11 @@ import (
 // are added as extra writable roots so the Agent can read, change, build and
 // run the user's own code without Tomako files being written into it.
 
+// desktopMCPServerPrefix names the MCP servers the desktop app declares in its
+// Codex home; only these are inherited into brand workspaces (and stripped
+// from a workspace's own trust section so a sync never duplicates them).
+const desktopMCPServerPrefix = "tomako_desktop_"
+
 // parseLocalProjectDirs accepts the TOML list from
 // [projects.agent.options] local_project_dirs and keeps only existing absolute
 // directories, resolved to their real path so sandbox rules match.
