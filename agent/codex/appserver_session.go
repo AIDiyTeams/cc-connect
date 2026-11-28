@@ -2528,6 +2528,17 @@ func (s *appServerSession) Events() <-chan core.Event {
 	return s.events
 }
 
+func (s *appServerSession) notificationForOtherThread(paramsRaw json.RawMessage) bool {
+	var scope struct {
+		ThreadID string `json:"threadId"`
+	}
+	if json.Unmarshal(paramsRaw, &scope) != nil || scope.ThreadID == "" {
+		return false
+	}
+	current := s.CurrentSessionID()
+	return current != "" && scope.ThreadID != current
+}
+
 func (s *appServerSession) CurrentSessionID() string {
 	v, _ := s.threadID.Load().(string)
 	return v
@@ -2742,6 +2753,12 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 }
 
 func (s *appServerSession) handleNotification(method string, paramsRaw json.RawMessage) {
+	// Codex reports a sub-agent's thread (spawn_agent) on this same connection.
+	// Only this session's own thread drives its turn and reply; the sub-agent's
+	// result reaches the parent through the tool call that started it.
+	if s.notificationForOtherThread(paramsRaw) {
+		return
+	}
 	switch method {
 	case "turn/started":
 		var notif turnNotification

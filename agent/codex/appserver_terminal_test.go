@@ -230,3 +230,25 @@ func TestAppServerSession_FinalProvenanceSurvivesDeltaAndCompletionTail(t *testi
 		}
 	}
 }
+
+// Regression: a sub-agent started with spawn_agent reported its own
+// turn/started on the same connection; it replaced the parent's turn, so the
+// parent's completion was ignored and the conversation never finished.
+func TestAppServerSession_SubAgentThreadCannotTakeOverTheTurn(t *testing.T) {
+	s := terminalTestSession()
+	s.handleNotification("turn/started", json.RawMessage(`{"threadId":"child-thread","turn":{"id":"child-turn"}}`))
+	s.handleNotification("item/agentMessage/delta", json.RawMessage(`{"threadId":"child-thread","itemId":"child-msg","delta":"sub-agent text"}`))
+	s.handleNotification("turn/completed", json.RawMessage(`{"threadId":"child-thread","turn":{"id":"child-turn","status":"completed"}}`))
+	if len(s.events) != 0 || s.currentTurn != "turn-1" {
+		t.Fatalf("a sub-agent changed the parent turn: current=%q events=%d", s.currentTurn, len(s.events))
+	}
+	s.handleItemCompleted(map[string]any{"type": "agentMessage", "id": "msg-1", "text": "Parent answer"})
+	s.handleNotification("turn/completed", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`))
+	if event := <-s.events; event.Type != core.EventText || event.Content != "Parent answer" {
+		t.Fatalf("text event = %#v", event)
+	}
+	if event := <-s.events; event.Type != core.EventResult || !event.Done {
+		t.Fatalf("result event = %#v", event)
+	}
+}
+
