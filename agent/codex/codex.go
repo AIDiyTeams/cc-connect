@@ -491,6 +491,11 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 			}
 			slog.Warn("codex: failed to inherit global config into per-user codex_home", "codex_home", codexHome, "error", err)
 		}
+		if localMachine != nil {
+			if err := linkUserCodexAssets(codexHome, localMachine.UserCodexHome); err != nil {
+				slog.Warn("codex: failed to link the person's Codex skills", "codex_home", codexHome, "error", err)
+			}
+		}
 	}
 
 	if provName != "" {
@@ -660,6 +665,7 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 		opts["local_machine_system"] = m.System
 		opts["local_computer_control"] = m.ComputerControl
 		opts["local_permission_file"] = m.PermissionFile
+		opts["local_user_codex_home"] = m.UserCodexHome
 	}
 	return opts
 }

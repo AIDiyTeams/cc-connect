@@ -82,6 +82,10 @@ type localMachine struct {
 	// PermissionFile is where the desktop app keeps the person's permission
 	// mode; it is read on every turn, so only someone at this computer sets it.
 	PermissionFile string
+	// UserCodexHome is the person's own Codex home (~/.codex); their skills and
+	// global AGENTS.md are linked into each brand's Codex home, as their Codex
+	// would load them.
+	UserCodexHome string
 }
 
 // parseLocalMachine reads local_machine_name, local_machine_system and
@@ -96,8 +100,50 @@ func parseLocalMachine(opts map[string]any) *localMachine {
 	system, _ := opts["local_machine_system"].(string)
 	control, _ := opts["local_computer_control"].(bool)
 	permissions, _ := opts["local_permission_file"].(string)
+	userCodexHome, _ := opts["local_user_codex_home"].(string)
 	return &localMachine{Name: name, System: strings.TrimSpace(system), ComputerControl: control,
-		PermissionFile: strings.TrimSpace(permissions)}
+		PermissionFile: strings.TrimSpace(permissions), UserCodexHome: strings.TrimSpace(userCodexHome)}
+}
+
+// linkUserCodexAssets makes the person's own Codex skills and global AGENTS.md
+// visible in a brand's Codex home. Existing entries are never replaced, so
+// Tomako's own files win; nothing is copied, so edits in ~/.codex apply at once.
+func linkUserCodexAssets(codexHome, userCodexHome string) error {
+	if codexHome == "" || userCodexHome == "" || !filepath.IsAbs(userCodexHome) {
+		return nil
+	}
+	if same, _ := filepath.Abs(codexHome); same == filepath.Clean(userCodexHome) {
+		return nil
+	}
+	if entries, err := os.ReadDir(filepath.Join(userCodexHome, "skills")); err == nil {
+		dir := filepath.Join(codexHome, "skills")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			target := filepath.Join(dir, name)
+			if _, err := os.Lstat(target); err == nil {
+				continue
+			}
+			if err := os.Symlink(filepath.Join(userCodexHome, "skills", name), target); err != nil {
+				return err
+			}
+		}
+	}
+	agents := filepath.Join(userCodexHome, "AGENTS.md")
+	if info, err := os.Stat(agents); err == nil && !info.IsDir() {
+		target := filepath.Join(codexHome, "AGENTS.md")
+		if _, err := os.Lstat(target); os.IsNotExist(err) {
+			if err := os.Symlink(agents, target); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Permission modes of a desktop conversation, the same three as Codex.

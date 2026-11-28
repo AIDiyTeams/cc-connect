@@ -253,3 +253,40 @@ func TestDesktopTurnsFollowThePersonsPermissionMode(t *testing.T) {
 		t.Fatal("a cloud session must not get a desktop sandbox")
 	}
 }
+
+// The person's own Codex skills and global AGENTS.md reach desktop
+// conversations, as they reach their Codex; Tomako's files are never replaced.
+func TestDesktopBrandHomesLinkThePersonsCodexAssets(t *testing.T) {
+	user := t.TempDir()
+	for _, dir := range []string{"skills/writing", "skills/.system", "skills/shared"} {
+		if err := os.MkdirAll(filepath.Join(user, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(user, "AGENTS.md"), []byte("be brief"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	brand := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(brand, "skills", "shared"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := linkUserCodexAssets(brand, user); err != nil {
+		t.Fatal(err)
+	}
+	if target, err := os.Readlink(filepath.Join(brand, "skills", "writing")); err != nil || target != filepath.Join(user, "skills", "writing") {
+		t.Fatalf("writing skill = %q, %v", target, err)
+	}
+	if _, err := os.Readlink(filepath.Join(brand, "skills", "shared")); err == nil {
+		t.Fatal("an existing Tomako skill was replaced")
+	}
+	if _, err := os.Lstat(filepath.Join(brand, "skills", ".system")); err == nil {
+		t.Fatal("hidden entries must not be linked")
+	}
+	if data, err := os.ReadFile(filepath.Join(brand, "AGENTS.md")); err != nil || string(data) != "be brief" {
+		t.Fatalf("AGENTS.md = %q, %v", data, err)
+	}
+	if err := linkUserCodexAssets(brand, user); err != nil {
+		t.Fatalf("linking twice must be harmless: %v", err)
+	}
+}
+
