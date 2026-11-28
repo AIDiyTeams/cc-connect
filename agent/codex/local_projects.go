@@ -72,23 +72,77 @@ func parseLocalProjectDirs(raw any) ([]string, error) {
 	return dirs, nil
 }
 
-// localProjectInstructions tells the Agent where the user's code lives. It is
-// prepended to the application's developer instructions on every turn.
-func localProjectInstructions(dirs []string) string {
-	if len(dirs) == 0 {
+// localMachine describes the user's computer when cc-connect runs inside the
+// Tomako desktop app. The app writes these options; a cloud host never does.
+type localMachine struct {
+	Name            string // the computer's name, e.g. "MacBook-Pro"
+	System          string // e.g. "macOS 15.6"
+	ComputerControl bool   // the tomako_desktop_computer MCP server is declared
+}
+
+// parseLocalMachine reads local_machine_name, local_machine_system and
+// local_computer_control from [projects.agent.options]. Without a name this is
+// not a desktop machine and it returns nil.
+func parseLocalMachine(opts map[string]any) *localMachine {
+	name, _ := opts["local_machine_name"].(string)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil
+	}
+	system, _ := opts["local_machine_system"].(string)
+	control, _ := opts["local_computer_control"].(bool)
+	return &localMachine{Name: name, System: strings.TrimSpace(system), ComputerControl: control}
+}
+
+// localMachineInstructions tells the Agent it runs on the user's own computer,
+// which folders it may change and how to operate the computer. It is prepended
+// to the application's developer instructions on every turn.
+func localMachineInstructions(machine *localMachine, dirs []string) string {
+	if machine == nil && len(dirs) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("# Projects on the user's computer\n\n")
-	b.WriteString("This conversation runs on the user's own computer. The user granted you these project folders:\n\n")
-	for _, dir := range dirs {
-		b.WriteString("- ")
-		b.WriteString(dir)
-		b.WriteString("\n")
+	b.WriteString("# This conversation runs on the user's own computer\n\n")
+	if machine != nil {
+		b.WriteString("You are running inside the Tomako desktop app on the user's computer \"")
+		b.WriteString(machine.Name)
+		b.WriteString("\"")
+		if machine.System != "" {
+			b.WriteString(" (")
+			b.WriteString(machine.System)
+			b.WriteString(")")
+		}
+		b.WriteString(". Commands you run, files you read and anything you see on screen are on this computer, not on a Tomako server. ")
+		b.WriteString("If the user asks where you run, say so plainly and name the computer.\n\n")
+	} else {
+		b.WriteString("This conversation runs on the user's own computer.\n\n")
 	}
-	b.WriteString("\nWhen the user's request concerns their product's code, site or deployment, work directly in these folders: read the code, make the change, run the project's own build and tests, and show the result. ")
-	b.WriteString("Use the project's own tooling and conventions. Commands that need the network or reach outside these folders (installing packages, git push, deploying) ask the user for approval; ")
-	b.WriteString("explain in one sentence what the command will do before asking. Never delete the user's files or rewrite git history unless the user asked for exactly that. ")
-	b.WriteString("Keep Tomako's own files (outputs, notes) out of the user's folders.")
-	return b.String()
+
+	b.WriteString("## Project folders\n\n")
+	if len(dirs) == 0 {
+		b.WriteString("The user has not granted any project folder yet. When a request needs their code or files, ")
+		b.WriteString("ask them to grant the folder from the Tomako menu bar: 本机 → 添加项目文件夹…, then continue once they have. ")
+		b.WriteString("Do not go looking through the rest of their disk instead.\n\n")
+	} else {
+		b.WriteString("The user granted you these project folders:\n\n")
+		for _, dir := range dirs {
+			b.WriteString("- ")
+			b.WriteString(dir)
+			b.WriteString("\n")
+		}
+		b.WriteString("\nWhen the user's request concerns their product's code, site or deployment, work directly in these folders: read the code, make the change, run the project's own build and tests, and show the result. ")
+		b.WriteString("Use the project's own tooling and conventions. Commands that need the network or reach outside these folders (installing packages, git push, deploying) ask the user for approval; ")
+		b.WriteString("explain in one sentence what the command will do before asking. Never delete the user's files or rewrite git history unless the user asked for exactly that. ")
+		b.WriteString("Keep Tomako's own files (outputs, notes) out of the user's folders.\n\n")
+	}
+
+	if machine != nil && machine.ComputerControl {
+		b.WriteString("## Operating the computer\n\n")
+		b.WriteString("The tomako_desktop_computer tools let you see and operate this computer: take a screenshot, click, type, press keys, scroll and open apps. ")
+		b.WriteString("Use them when the user asks you to do something in an app or to check what is on screen, or when a task can only be finished in an app's interface. ")
+		b.WriteString("Take a screenshot before acting and another afterwards to confirm the result. ")
+		b.WriteString("Never type passwords, payment or identity details, and never send, publish, buy or delete anything unless the user asked for exactly that in this conversation. ")
+		b.WriteString("If a tool reports a missing permission, tell the user to allow Tomako under System Settings → Privacy & Security → Screen Recording and Accessibility, then try again.")
+	}
+	return strings.TrimRight(b.String(), "\n")
 }

@@ -252,6 +252,8 @@ type appServerSession struct {
 	developerInstructionsManaged bool
 	// Folders on the user's machine granted from the desktop app; see local_projects.go.
 	localProjectDirs []string
+	// The user's computer when running in the desktop app; nil on cloud hosts.
+	localMachine *localMachine
 	// Catalog and filesystem exclusions are immutable for a launched process.
 	workbenchSkillScope *bool
 
@@ -1077,7 +1079,7 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 	}
 	var instructions any
 	policy := s.runtime.DeveloperInstructions
-	if local := localProjectInstructions(s.localProjectDirs); local != "" && s.runtime.ToolProfile != core.ToolProfilePublicResearch {
+	if local := localMachineInstructions(s.localMachine, s.localProjectDirs); local != "" && s.runtime.ToolProfile != core.ToolProfilePublicResearch {
 		policy = local + "\n\n" + policy
 	}
 	if s.runtime.ToolProfile != core.ToolProfilePublicResearch && imageRuntimeAuthorized(s.runtime) {

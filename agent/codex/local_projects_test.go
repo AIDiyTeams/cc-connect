@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,8 +52,36 @@ func TestLocalProjectsReachThreadAndInstructions(t *testing.T) {
 	if params["sandbox"] != "workspace-write" || params["approvalPolicy"] != "on-request" {
 		t.Fatalf("workspace mode = %v/%v", params["sandbox"], params["approvalPolicy"])
 	}
-	if got := localProjectInstructions([]string{dir}); !strings.Contains(got, dir) {
+	if got := localMachineInstructions(nil, []string{dir}); !strings.Contains(got, dir) {
 		t.Fatalf("instructions do not name the folder: %q", got)
+	}
+}
+
+// Regression: on the desktop app with no folder granted, the Agent was told
+// nothing and answered that it could not see which computer it ran on.
+func TestDesktopAgentKnowsItsComputer(t *testing.T) {
+	machine := parseLocalMachine(map[string]any{
+		"local_machine_name": "MacBook-Pro", "local_machine_system": "macOS 15.6", "local_computer_control": true,
+	})
+	got := localMachineInstructions(machine, nil)
+	for _, want := range []string{"\"MacBook-Pro\"", "macOS 15.6", "not on a Tomako server", "本机 → 添加项目文件夹", "tomako_desktop_computer", "Screen Recording"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("desktop instructions lack %q:\n%s", want, got)
+		}
+	}
+
+	s := &appServerSession{workDir: t.TempDir(), developerInstructionsManaged: true, localMachine: machine}
+	block := s.turnDeveloperInstructions()
+	if block == nil || !strings.Contains(fmt.Sprint(block), "MacBook-Pro") {
+		t.Fatalf("turn instructions do not carry the computer: %v", block)
+	}
+
+	if parseLocalMachine(map[string]any{}) != nil || localMachineInstructions(nil, nil) != "" {
+		t.Fatal("a cloud host must not be described as the user's computer")
+	}
+	noControl := localMachineInstructions(parseLocalMachine(map[string]any{"local_machine_name": "Mac"}), nil)
+	if strings.Contains(noControl, "tomako_desktop_computer") {
+		t.Fatal("computer control promised without the tools")
 	}
 }
 

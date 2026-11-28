@@ -46,6 +46,7 @@ type Agent struct {
 	memoryFactTitle      string   // default title for written fact files
 	memoryInstructions   string   // optional instructions.md body; empty → minimal generic text
 	localProjectDirs     []string // folders on the user's machine the Agent may change; see local_projects.go
+	localMachine         *localMachine
 	providers            []core.ProviderConfig
 	activeIdx            int      // -1 = no provider set
 	configEnv            []string // env vars from [projects.agent.options.env] — persists across SetSessionEnv calls
@@ -137,6 +138,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		memoryFactTitle:      strings.TrimSpace(memoryFactTitle),
 		memoryInstructions:   memoryInstructions,
 		localProjectDirs:     localProjectDirs,
+		localMachine:         parseLocalMachine(opts),
 		configEnv:            configEnv,
 		activeIdx:            -1,
 	}, nil
@@ -422,6 +424,7 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 	codexHome := a.codexHome
 	permissionsProfile := a.permissionsProfile
 	localProjectDirs := a.localProjectDirs
+	localMachine := a.localMachine
 	cliBin := a.cliBin
 	cliExtraArgs := a.cliExtraArgs
 	workDir := a.workDir
@@ -503,6 +506,7 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 		session, err := newAppServerSession(ctx, appServerURL, workDir, model, reasoningEffort, mode, permissionsProfile, sessionID, baseURL, provName, extraEnv, codexHome, runtime)
 		if err == nil && permissionsProfile == "" {
 			session.localProjectDirs = localProjectDirs
+			session.localMachine = localMachine
 		}
 		return session, err
 	}
