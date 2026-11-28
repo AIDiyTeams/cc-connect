@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
@@ -1185,7 +1186,25 @@ func (bp *BridgePlatform) SendInteraction(ctx context.Context, replyCtx any, req
 	if request.Blocking != nil {
 		message["blocking"] = *request.Blocking
 	}
+	if request.Kind == InteractionKindApproval {
+		// The person decides on the exact command or change, as in Codex.
+		message["tool_name"] = boundedOpaqueValue(request.ToolName, 64)
+		message["input_preview"] = boundedPreview(request.InputPreview, 4000)
+	}
 	return bp.server.sendToAdapter(rc.Platform, message)
+}
+
+// boundedPreview keeps a human-readable preview within max bytes on a rune boundary.
+func boundedPreview(value string, max int) string {
+	value = strings.TrimSpace(value)
+	if len(value) <= max {
+		return value
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut] + "…"
 }
 
 func (bp *BridgePlatform) UpdateMessage(ctx context.Context, replyCtx any, content string) error {

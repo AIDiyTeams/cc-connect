@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -78,6 +79,9 @@ type localMachine struct {
 	Name            string // the computer's name, e.g. "MacBook-Pro"
 	System          string // e.g. "macOS 15.6"
 	ComputerControl bool   // the tomako_desktop_computer MCP server is declared
+	// PermissionFile is where the desktop app keeps the person's permission
+	// mode; it is read on every turn, so only someone at this computer sets it.
+	PermissionFile string
 }
 
 // parseLocalMachine reads local_machine_name, local_machine_system and
@@ -91,7 +95,54 @@ func parseLocalMachine(opts map[string]any) *localMachine {
 	}
 	system, _ := opts["local_machine_system"].(string)
 	control, _ := opts["local_computer_control"].(bool)
-	return &localMachine{Name: name, System: strings.TrimSpace(system), ComputerControl: control}
+	permissions, _ := opts["local_permission_file"].(string)
+	return &localMachine{Name: name, System: strings.TrimSpace(system), ComputerControl: control,
+		PermissionFile: strings.TrimSpace(permissions)}
+}
+
+// Permission modes of a desktop conversation, the same three as Codex.
+const (
+	permissionReadOnly   = "read-only"   // reads freely; every change or command outside asks
+	permissionWorkspace  = "workspace"   // edits in the working folder run; network and outside ask
+	permissionFullAccess = "full-access" // no sandbox, never asks
+)
+
+// permissionMode reads the person's current mode; anything unreadable is the
+// default, never a wider mode.
+func (m *localMachine) permissionMode() string {
+	if m == nil || m.PermissionFile == "" {
+		return permissionWorkspace
+	}
+	data, err := os.ReadFile(m.PermissionFile)
+	if err != nil {
+		return permissionWorkspace
+	}
+	var state struct {
+		PermissionMode string `json:"permissionMode"`
+	}
+	if json.Unmarshal(data, &state) != nil {
+		return permissionWorkspace
+	}
+	switch state.PermissionMode {
+	case permissionReadOnly, permissionFullAccess:
+		return state.PermissionMode
+	default:
+		return permissionWorkspace
+	}
+}
+
+// localTurnPolicy returns Codex's approval policy and sandbox policy for a
+// desktop turn under the person's current mode.
+func localTurnPolicy(mode string, writableRoots []string) (string, map[string]any) {
+	switch mode {
+	case permissionReadOnly:
+		return "on-request", map[string]any{"type": "readOnly", "networkAccess": false}
+	case permissionFullAccess:
+		return "never", map[string]any{"type": "dangerFullAccess"}
+	default:
+		roots := append([]string{}, writableRoots...)
+		return "on-request", map[string]any{"type": "workspaceWrite", "writableRoots": roots, "networkAccess": false}
+	}
 }
 
 // resolveWorkingDir returns the directory a turn runs in. On a desktop machine

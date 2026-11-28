@@ -659,6 +659,7 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 		opts["local_machine_name"] = m.Name
 		opts["local_machine_system"] = m.System
 		opts["local_computer_control"] = m.ComputerControl
+		opts["local_permission_file"] = m.PermissionFile
 	}
 	return opts
 }

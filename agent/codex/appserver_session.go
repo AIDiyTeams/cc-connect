@@ -701,6 +701,14 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 	if profile := strings.TrimSpace(s.permissionsProfile); profile != "" {
 		params["permissions"] = profile
 		params["approvalPolicy"] = "never"
+	} else if s.localMachine != nil {
+		// The thread starts under the person's current mode; each turn re-applies it.
+		approval, sandbox := localTurnPolicy(s.localMachine.permissionMode(), nil)
+		params["approvalPolicy"] = approval
+		params["sandbox"] = map[string]string{"readOnly": "read-only", "dangerFullAccess": "danger-full-access"}[sandbox["type"].(string)]
+		if params["sandbox"] == "" {
+			params["sandbox"] = "workspace-write"
+		}
 	} else if approval, sandbox := appServerModeSettings(s.mode); approval != "" {
 		params["approvalPolicy"] = approval
 		if sandbox != "" {
@@ -897,10 +905,24 @@ func (s *appServerSession) turnStartParams(threadID string, input []map[string]a
 	if profile := strings.TrimSpace(s.permissionsProfile); profile != "" {
 		params["permissions"] = profile
 		params["approvalPolicy"] = "never"
+	} else if s.localMachine != nil {
+		// A desktop turn runs under the mode the person chose on this computer.
+		approval, sandbox := localTurnPolicy(s.localMachine.permissionMode(), s.localWritableRoots())
+		params["approvalPolicy"] = approval
+		params["sandboxPolicy"] = sandbox
 	} else if approval, _ := appServerModeSettings(s.mode); approval != "" {
 		params["approvalPolicy"] = approval
 	}
 	return params
+}
+
+// localWritableRoots are the granted folders plus Tomako's own workspace.
+func (s *appServerSession) localWritableRoots() []string {
+	roots := append([]string(nil), s.localProjectDirs...)
+	if s.workDir != "" {
+		roots = append(roots, s.workDir)
+	}
+	return roots
 }
 
 // SetSessionRuntime applies a control-plane snapshot to this app-server

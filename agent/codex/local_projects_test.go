@@ -204,3 +204,52 @@ func TestBrandAgentsInheritTheDesktopMachine(t *testing.T) {
 		t.Fatalf("machine = %+v", got.localMachine)
 	}
 }
+
+// The three Codex permission modes, read from the desktop app on every turn.
+func TestDesktopTurnsFollowThePersonsPermissionMode(t *testing.T) {
+	state := t.TempDir()
+	project := t.TempDir()
+	file := filepath.Join(t.TempDir(), "folders.json")
+	s := &appServerSession{workDir: state, mode: "workspace", localProjectDirs: []string{project},
+		localMachine: &localMachine{Name: "Mac", PermissionFile: file}}
+
+	cases := []struct {
+		content, approval, sandbox string
+	}{
+		{"", "on-request", "workspaceWrite"}, // missing file: the default, never wider
+		{`{"permissionMode":"read-only"}`, "on-request", "readOnly"},
+		{`{"permissionMode":"full-access"}`, "never", "dangerFullAccess"},
+		{`{"permissionMode":"root"}`, "on-request", "workspaceWrite"},
+		{`not json`, "on-request", "workspaceWrite"},
+	}
+	for _, c := range cases {
+		_ = os.Remove(file)
+		if c.content != "" {
+			if err := os.WriteFile(file, []byte(c.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		params := s.turnStartParams("t", nil)
+		sandbox, _ := params["sandboxPolicy"].(map[string]any)
+		if params["approvalPolicy"] != c.approval || sandbox["type"] != c.sandbox {
+			t.Fatalf("%q -> %v / %v", c.content, params["approvalPolicy"], sandbox)
+		}
+		if c.sandbox == "workspaceWrite" {
+			roots, _ := sandbox["writableRoots"].([]string)
+			if len(roots) != 2 || roots[0] != project || roots[1] != state || sandbox["networkAccess"] != false {
+				t.Fatalf("workspace sandbox = %v", sandbox)
+			}
+		}
+	}
+	if err := os.WriteFile(file, []byte(`{"permissionMode":"full-access"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.threadRequestParams(); got["sandbox"] != "danger-full-access" || got["approvalPolicy"] != "never" {
+		t.Fatalf("thread = %v / %v", got["sandbox"], got["approvalPolicy"])
+	}
+	// A cloud session (no machine) keeps its configured policy.
+	cloud := &appServerSession{workDir: state, mode: "workspace"}
+	if _, ok := cloud.turnStartParams("t", nil)["sandboxPolicy"]; ok {
+		t.Fatal("a cloud session must not get a desktop sandbox")
+	}
+}
