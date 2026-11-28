@@ -1047,6 +1047,11 @@ func main() {
 	// Start bridge server if enabled
 	var bridgeSrv *core.BridgeServer
 	if cfg.Bridge.Enabled != nil && *cfg.Bridge.Enabled {
+		// A supervisor (the desktop app) passes the credential through the
+		// environment so it is never written into config.toml.
+		if strings.TrimSpace(cfg.Bridge.Token) == "" {
+			cfg.Bridge.Token = strings.TrimSpace(os.Getenv("CC_CONNECT_BRIDGE_TOKEN"))
+		}
 		port := cfg.Bridge.Port
 		if port <= 0 {
 			port = 9810
@@ -1073,7 +1078,16 @@ func main() {
 			bridgeSrv.RegisterEngine(cfg.Projects[i].Name, e, bp)
 			e.AddPlatform(bp)
 		}
-		bridgeSrv.Start()
+		if dialURL := strings.TrimSpace(cfg.Bridge.DialURL); dialURL != "" {
+			dialCtx, cancelDial := context.WithCancel(context.Background())
+			defer cancelDial()
+			if err := bridgeSrv.StartDialOut(dialCtx, dialURL, nil); err != nil {
+				slog.Error("bridge: invalid dial_url", "error", err)
+				os.Exit(1)
+			}
+		} else {
+			bridgeSrv.Start()
+		}
 	}
 
 	// Start webhook server if enabled
@@ -1102,6 +1116,14 @@ func main() {
 			port = 9820
 		}
 		mgmtSrv = core.NewManagementServer(port, cfg.Management.Token, cfg.Management.CORSOrigins)
+		relayUpstream := strings.TrimSpace(cfg.Management.ModelRelayUpstream)
+		if relayUpstream == "" {
+			relayUpstream = defaultModelRelayUpstream()
+		}
+		if err := mgmtSrv.SetModelRelayUpstream(relayUpstream); err != nil {
+			slog.Error("management: invalid model_relay_upstream", "error", err)
+			os.Exit(1)
+		}
 		mgmtSrv.SetHost(cfg.Management.Host)
 		for i, e := range engines {
 			mgmtSrv.RegisterEngine(cfg.Projects[i].Name, e)

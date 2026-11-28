@@ -42,9 +42,10 @@ type Agent struct {
 	cliBin               string   // CLI binary name, default "codex"
 	cliExtraArgs         []string // extra args parsed from cli_path after the binary
 	sessionWorkspaceBase string
-	memoryExtension      string // Codex memories extension name; default "tomako"
-	memoryFactTitle      string // default title for written fact files
-	memoryInstructions   string // optional instructions.md body; empty → minimal generic text
+	memoryExtension      string   // Codex memories extension name; default "tomako"
+	memoryFactTitle      string   // default title for written fact files
+	memoryInstructions   string   // optional instructions.md body; empty → minimal generic text
+	localProjectDirs     []string // folders on the user's machine the Agent may change; see local_projects.go
 	providers            []core.ProviderConfig
 	activeIdx            int      // -1 = no provider set
 	configEnv            []string // env vars from [projects.agent.options.env] — persists across SetSessionEnv calls
@@ -70,6 +71,10 @@ func New(opts map[string]any) (core.Agent, error) {
 	memoryInstructions, _ := opts["memory_instructions"].(string)
 	mode = normalizeMode(mode)
 	backend = normalizeBackend(backend)
+	localProjectDirs, err := parseLocalProjectDirs(opts["local_project_dirs"])
+	if err != nil {
+		return nil, err
+	}
 	appServerURL = normalizeAppServerURL(appServerURL)
 	permissionsProfile = strings.TrimSpace(permissionsProfile)
 	if permissionsProfile != "" && backend != "app_server" {
@@ -131,6 +136,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		memoryExtension:      strings.TrimSpace(memoryExtension),
 		memoryFactTitle:      strings.TrimSpace(memoryFactTitle),
 		memoryInstructions:   memoryInstructions,
+		localProjectDirs:     localProjectDirs,
 		configEnv:            configEnv,
 		activeIdx:            -1,
 	}, nil
@@ -171,6 +177,8 @@ func normalizeMode(raw string) string {
 		return "auto-edit"
 	case "full-auto", "fullauto", "full_auto", "auto":
 		return "full-auto"
+	case "workspace", "local":
+		return "workspace"
 	case "yolo", "bypass", "dangerously-bypass", "bypasspermissions", "bypass-permissions", "bypass_permissions":
 		return "yolo"
 	default:
@@ -413,6 +421,7 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 	appServerURL := a.appServerURL
 	codexHome := a.codexHome
 	permissionsProfile := a.permissionsProfile
+	localProjectDirs := a.localProjectDirs
 	cliBin := a.cliBin
 	cliExtraArgs := a.cliExtraArgs
 	workDir := a.workDir
@@ -491,7 +500,11 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 	}
 
 	if backend == "app_server" {
-		return newAppServerSession(ctx, appServerURL, workDir, model, reasoningEffort, mode, permissionsProfile, sessionID, baseURL, provName, extraEnv, codexHome, runtime)
+		session, err := newAppServerSession(ctx, appServerURL, workDir, model, reasoningEffort, mode, permissionsProfile, sessionID, baseURL, provName, extraEnv, codexHome, runtime)
+		if err == nil && permissionsProfile == "" {
+			session.localProjectDirs = localProjectDirs
+		}
+		return session, err
 	}
 	if codexHome != "" {
 		extraEnv = append(extraEnv, "CODEX_HOME="+codexHome)

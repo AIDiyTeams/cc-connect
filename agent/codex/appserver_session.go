@@ -250,6 +250,8 @@ type appServerSession struct {
 	// Resumed threads may retain a previous turn's collaboration instructions.
 	// A later unscoped turn must explicitly restore Codex's built-in default.
 	developerInstructionsManaged bool
+	// Folders on the user's machine granted from the desktop app; see local_projects.go.
+	localProjectDirs []string
 	// Catalog and filesystem exclusions are immutable for a launched process.
 	workbenchSkillScope *bool
 
@@ -703,6 +705,9 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 			params["sandbox"] = sandbox
 		}
 	}
+	if len(s.localProjectDirs) > 0 && params["sandbox"] == "workspace-write" {
+		config["sandbox_workspace_write.writable_roots"] = append([]string(nil), s.localProjectDirs...)
+	}
 	s.applyPublicResearchProfile(params, config)
 	s.shareFencedPromptPrefix(params, config)
 	return params
@@ -710,6 +715,10 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 
 func appServerModeSettings(mode string) (approval string, sandbox string) {
 	switch normalizeMode(mode) {
+	case "workspace":
+		// The local default, as in Codex on a developer's own machine: edits
+		// inside the writable roots run freely; anything beyond asks first.
+		return "on-request", "workspace-write"
 	case "auto-edit", "full-auto":
 		return "never", "workspace-write"
 	case "yolo":
@@ -1068,6 +1077,9 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 	}
 	var instructions any
 	policy := s.runtime.DeveloperInstructions
+	if local := localProjectInstructions(s.localProjectDirs); local != "" && s.runtime.ToolProfile != core.ToolProfilePublicResearch {
+		policy = local + "\n\n" + policy
+	}
 	if s.runtime.ToolProfile != core.ToolProfilePublicResearch && imageRuntimeAuthorized(s.runtime) {
 		policy = imageFramingInstructions + "\n\n" + imageSchedulingInstructions + "\n\n" + policy
 	}
