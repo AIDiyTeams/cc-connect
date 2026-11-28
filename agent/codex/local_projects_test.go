@@ -52,7 +52,7 @@ func TestLocalProjectsReachThreadAndInstructions(t *testing.T) {
 	if params["sandbox"] != "workspace-write" || params["approvalPolicy"] != "on-request" {
 		t.Fatalf("workspace mode = %v/%v", params["sandbox"], params["approvalPolicy"])
 	}
-	if got := localMachineInstructions(nil, []string{dir}); !strings.Contains(got, dir) {
+	if got := localMachineInstructions(nil, []string{dir}, "", ""); !strings.Contains(got, dir) {
 		t.Fatalf("instructions do not name the folder: %q", got)
 	}
 }
@@ -63,23 +63,24 @@ func TestDesktopAgentKnowsItsComputer(t *testing.T) {
 	machine := parseLocalMachine(map[string]any{
 		"local_machine_name": "MacBook-Pro", "local_machine_system": "macOS 15.6", "local_computer_control": true,
 	})
-	got := localMachineInstructions(machine, nil)
+	got := localMachineInstructions(machine, nil, "", "")
 	for _, want := range []string{"\"MacBook-Pro\"", "macOS 15.6", "not on a Tomako server", "本机 → 添加项目文件夹", "tomako_desktop_computer", "Screen Recording"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("desktop instructions lack %q:\n%s", want, got)
 		}
 	}
 
-	s := &appServerSession{workDir: t.TempDir(), developerInstructionsManaged: true, localMachine: machine}
+	// Not managed: the application sent no policy this turn; the machine still describes itself.
+	s := &appServerSession{workDir: t.TempDir(), localMachine: machine}
 	block := s.turnDeveloperInstructions()
 	if block == nil || !strings.Contains(fmt.Sprint(block), "MacBook-Pro") {
 		t.Fatalf("turn instructions do not carry the computer: %v", block)
 	}
 
-	if parseLocalMachine(map[string]any{}) != nil || localMachineInstructions(nil, nil) != "" {
+	if parseLocalMachine(map[string]any{}) != nil || localMachineInstructions(nil, nil, "", "") != "" {
 		t.Fatal("a cloud host must not be described as the user's computer")
 	}
-	noControl := localMachineInstructions(parseLocalMachine(map[string]any{"local_machine_name": "Mac"}), nil)
+	noControl := localMachineInstructions(parseLocalMachine(map[string]any{"local_machine_name": "Mac"}), nil, "", "")
 	if strings.Contains(noControl, "tomako_desktop_computer") {
 		t.Fatal("computer control promised without the tools")
 	}
@@ -119,5 +120,56 @@ command = "rm"
 	}
 	if strings.Contains(got, "someone_elses") {
 		t.Fatalf("an unrelated MCP server was inherited:\n%s", got)
+	}
+}
+
+// A desktop conversation opened in a folder runs there, like Codex or Claude
+// Code; the cloud cannot move it to a folder the user did not grant.
+func TestConversationRunsInItsGrantedFolder(t *testing.T) {
+	root := t.TempDir()
+	granted := filepath.Join(root, "site")
+	nested := filepath.Join(granted, "web")
+	other := filepath.Join(root, "private")
+	for _, dir := range []string{nested, other} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	granted, _ = filepath.EvalSymlinks(granted)
+	nested, _ = filepath.EvalSymlinks(nested)
+	state := t.TempDir()
+	machine := &localMachine{Name: "Mac"}
+
+	for requested, want := range map[string]string{"": state, granted: granted, nested: nested} {
+		got, err := resolveWorkingDir(machine, []string{granted}, requested, state)
+		if err != nil || got != want {
+			t.Fatalf("%q -> %q, %v; want %q", requested, got, err, want)
+		}
+	}
+	for _, requested := range []string{other, granted + "-evil", "relative", filepath.Join(root, "missing")} {
+		if _, err := resolveWorkingDir(machine, []string{granted}, requested, state); err == nil {
+			t.Fatalf("%q was accepted", requested)
+		}
+	}
+	if got, _ := resolveWorkingDir(nil, nil, other, state); got != state {
+		t.Fatal("a cloud host must ignore a working folder")
+	}
+
+	s := &appServerSession{workDir: state, mode: "workspace", localMachine: machine, localProjectDirs: []string{granted}}
+	s.runtime.WorkingDir = nested
+	if s.threadRequestParams()["cwd"] != nested || s.turnStartParams("t", nil)["cwd"] != nested {
+		t.Fatal("the turn does not run in the conversation's folder")
+	}
+	roots := s.threadRequestParams()["config"].(map[string]any)["sandbox_workspace_write.writable_roots"].([]string)
+	if len(roots) != 2 || roots[1] != state {
+		t.Fatalf("Tomako's workspace must stay writable: %v", roots)
+	}
+	if text := fmt.Sprint(s.turnDeveloperInstructions()); !strings.Contains(text, "opened this conversation in the folder "+nested) ||
+		!strings.Contains(text, filepath.Join(state, "outputs")) {
+		t.Fatalf("instructions do not name the working folder: %s", text)
+	}
+	s.runtime.WorkingDir = other
+	if _, err := s.turnWorkingDir(); err == nil || s.turnCwd() != state {
+		t.Fatal("an ungranted folder must be refused")
 	}
 }

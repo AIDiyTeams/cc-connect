@@ -94,10 +94,53 @@ func parseLocalMachine(opts map[string]any) *localMachine {
 	return &localMachine{Name: name, System: strings.TrimSpace(system), ComputerControl: control}
 }
 
+// resolveWorkingDir returns the directory a turn runs in. On a desktop machine
+// a conversation may name a folder; it must lie inside a folder the user
+// granted on this computer, whatever the cloud sent. Elsewhere, and without a
+// folder, the turn runs in the brand workspace (fallback).
+func resolveWorkingDir(machine *localMachine, granted []string, requested, fallback string) (string, error) {
+	requested = strings.TrimSpace(requested)
+	if requested == "" || machine == nil {
+		return fallback, nil
+	}
+	if !filepath.IsAbs(requested) {
+		return "", fmt.Errorf("codex: the conversation's folder %q is not an absolute path", requested)
+	}
+	resolved, err := filepath.EvalSymlinks(requested)
+	if err != nil {
+		return "", fmt.Errorf("codex: the conversation's folder %q is not on this computer", requested)
+	}
+	for _, dir := range granted {
+		if resolved == dir || strings.HasPrefix(resolved, dir+string(filepath.Separator)) {
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("codex: the folder %q is not granted to Tomako on this computer", requested)
+}
+
+// turnWorkingDir resolves this session's folder for the current turn.
+func (s *appServerSession) turnWorkingDir() (string, error) {
+	s.runtimeMu.RLock()
+	requested := s.runtime.WorkingDir
+	s.runtimeMu.RUnlock()
+	return resolveWorkingDir(s.localMachine, s.localProjectDirs, requested, s.workDir)
+}
+
+// turnCwd is turnWorkingDir for request parameters; an ungranted folder was
+// already refused before the turn started, so it falls back to the workspace.
+func (s *appServerSession) turnCwd() string {
+	if dir, err := s.turnWorkingDir(); err == nil {
+		return dir
+	}
+	return s.workDir
+}
+
 // localMachineInstructions tells the Agent it runs on the user's own computer,
-// which folders it may change and how to operate the computer. It is prepended
-// to the application's developer instructions on every turn.
-func localMachineInstructions(machine *localMachine, dirs []string) string {
+// which folders it may change and how to operate the computer. workingDir is
+// the conversation's chosen folder ("" when it works in Tomako's workspace)
+// and stateDir is Tomako's own workspace. It is prepended to the
+// application's developer instructions on every turn.
+func localMachineInstructions(machine *localMachine, dirs []string, workingDir, stateDir string) string {
 	if machine == nil && len(dirs) == 0 {
 		return ""
 	}
@@ -118,10 +161,24 @@ func localMachineInstructions(machine *localMachine, dirs []string) string {
 		b.WriteString("This conversation runs on the user's own computer.\n\n")
 	}
 
+	if workingDir != "" {
+		b.WriteString("## Working folder\n\n")
+		b.WriteString("The user opened this conversation in the folder ")
+		b.WriteString(workingDir)
+		b.WriteString(". It is your current directory: read, search and change the files there as you would in Codex or Claude Code, run the project's own commands from it, and refer to files by their path in it. ")
+		if stateDir != "" {
+			b.WriteString("Put Tomako's own outputs and notes under ")
+			b.WriteString(filepath.Join(stateDir, "outputs"))
+			b.WriteString(", not in this folder.")
+		}
+		b.WriteString("\n\n")
+	}
+
 	b.WriteString("## Project folders\n\n")
 	if len(dirs) == 0 {
 		b.WriteString("The user has not granted any project folder yet. When a request needs their code or files, ")
-		b.WriteString("ask them to grant the folder from the Tomako menu bar: 本机 → 添加项目文件夹…, then continue once they have. ")
+		b.WriteString("ask them to start a conversation in that folder with the folder button below the message box, ")
+		b.WriteString("or to grant it from the menu bar: 本机 → 添加项目文件夹…, then continue once they have. ")
 		b.WriteString("Do not go looking through the rest of their disk instead.\n\n")
 	} else {
 		b.WriteString("The user granted you these project folders:\n\n")

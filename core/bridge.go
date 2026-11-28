@@ -1958,6 +1958,7 @@ func normalizeSessionRuntime(runtime SessionRuntime) SessionRuntime {
 		runtime.WebSearch = ""
 	}
 	runtime.RouteGrant = boundedSecretValue(runtime.RouteGrant, 12*1024)
+	runtime.WorkingDir = boundedSecretValue(runtime.WorkingDir, 1024)
 	runtime.RoutePolicyID = boundedOpaqueValue(runtime.RoutePolicyID, 64)
 	runtime.InferenceRequestID = boundedOpaqueValue(runtime.InferenceRequestID, 96)
 	runtime.WorkspaceID = boundedOpaqueValue(runtime.WorkspaceID, 64)

@@ -618,7 +618,7 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 	params := map[string]any{
 		"experimentalRawEvents":  false,
 		"persistExtendedHistory": false,
-		"cwd":                    s.workDir,
+		"cwd":                    s.turnCwd(),
 		"config":                 config,
 	}
 	if model := s.GetModel(); model != "" {
@@ -708,7 +708,13 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 		}
 	}
 	if len(s.localProjectDirs) > 0 && params["sandbox"] == "workspace-write" {
-		config["sandbox_workspace_write.writable_roots"] = append([]string(nil), s.localProjectDirs...)
+		roots := append([]string(nil), s.localProjectDirs...)
+		// The working folder may be a granted project; Tomako's own workspace
+		// stays writable for its outputs.
+		if s.localMachine != nil {
+			roots = append(roots, s.workDir)
+		}
+		config["sandbox_workspace_write.writable_roots"] = roots
 	}
 	s.applyPublicResearchProfile(params, config)
 	s.shareFencedPromptPrefix(params, config)
@@ -832,6 +838,9 @@ func (s *appServerSession) Send(prompt string, images []core.ImageAttachment, fi
 		})
 	}
 
+	if _, err := s.turnWorkingDir(); err != nil {
+		return err
+	}
 	turnStartedAt := time.Now()
 	var resp turnStartResponse
 	if err := s.request("turn/start", s.turnStartParams(threadID, input), &resp); err != nil {
@@ -868,7 +877,7 @@ func (s *appServerSession) turnStartParams(threadID string, input []map[string]a
 	params := map[string]any{
 		"threadId": threadID,
 		"input":    input,
-		"cwd":      s.workDir,
+		"cwd":      s.turnCwd(),
 	}
 	if model := s.GetModel(); model != "" {
 		params["model"] = model
@@ -1074,13 +1083,23 @@ func (s *appServerSession) SupportsDeveloperInstructions() bool { return true }
 func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 	s.runtimeMu.RLock()
 	defer s.runtimeMu.RUnlock()
-	if !s.developerInstructionsManaged {
+	local := ""
+	if s.runtime.ToolProfile != core.ToolProfilePublicResearch {
+		workingDir := ""
+		if dir, err := resolveWorkingDir(s.localMachine, s.localProjectDirs, s.runtime.WorkingDir, s.workDir); err == nil && dir != s.workDir {
+			workingDir = dir
+		}
+		local = localMachineInstructions(s.localMachine, s.localProjectDirs, workingDir, s.workDir)
+	}
+	// A desktop machine always describes itself, even on turns where the
+	// application sends no policy of its own.
+	if !s.developerInstructionsManaged && local == "" {
 		return nil
 	}
 	var instructions any
 	policy := s.runtime.DeveloperInstructions
-	if local := localMachineInstructions(s.localMachine, s.localProjectDirs); local != "" && s.runtime.ToolProfile != core.ToolProfilePublicResearch {
-		policy = local + "\n\n" + policy
+	if local != "" {
+		policy = strings.TrimRight(local+"\n\n"+policy, "\n")
 	}
 	if s.runtime.ToolProfile != core.ToolProfilePublicResearch && imageRuntimeAuthorized(s.runtime) {
 		policy = imageFramingInstructions + "\n\n" + imageSchedulingInstructions + "\n\n" + policy

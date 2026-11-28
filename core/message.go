@@ -260,6 +260,10 @@ type SessionRuntime struct {
 	// ExecutionProfile "unattended" marks work Portal runs on a schedule with
 	// nobody watching (a standing task's run): no tool may wait on a person.
 	ExecutionProfile string `json:"execution_profile,omitempty"`
+	// WorkingDir is the folder on the user's computer a desktop conversation
+	// works in. Only an agent running on that computer honours it, and only
+	// inside folders granted there.
+	WorkingDir string `json:"working_dir,omitempty"`
 	// ToolProfile is a trusted control-plane capability selection, never inferred
 	// from user text. Public research exposes search/reading without workbench actions.
 	ToolProfile      string `json:"tool_profile,omitempty"`
