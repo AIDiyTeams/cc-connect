@@ -1274,6 +1274,8 @@ func (s *appServerSession) handleServerRequest(probe map[string]json.RawMessage)
 		s.handleApprovalRequest(rawID, method, params)
 	case "item/permissions/requestApproval":
 		s.handlePermissionsApproval(rawID, params)
+	case "mcpServer/elicitation/request":
+		s.handleMcpElicitation(rawID, params)
 	case "item/tool/requestUserInput":
 		s.handleRequestUserInput(rawID, params)
 	case "item/tool/call":
@@ -1284,6 +1286,84 @@ func (s *appServerSession) handleServerRequest(probe map[string]json.RawMessage)
 			"error": map[string]any{"code": -32601, "message": "method not found"},
 		})
 	}
+}
+
+// handleMcpElicitation answers Codex's confirmation before an MCP tool call
+// (an elicitation with an empty form). The person sees which server and tool
+// will run with which arguments, as in Codex. Forms that ask for real input are
+// declined: the bridge has no field-by-field MCP form yet.
+func (s *appServerSession) handleMcpElicitation(rawID json.RawMessage, paramsRaw json.RawMessage) {
+	var params struct {
+		ServerName      string         `json:"serverName"`
+		Message         string         `json:"message"`
+		RequestedSchema map[string]any `json:"requestedSchema"`
+		Meta            map[string]any `json:"_meta"`
+	}
+	reply := func(action string) {
+		_ = s.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID,
+			"result": map[string]any{"action": action, "content": nil, "_meta": nil}})
+	}
+	if err := json.Unmarshal(paramsRaw, &params); err != nil {
+		reply("decline")
+		return
+	}
+	if properties, _ := params.RequestedSchema["properties"].(map[string]any); len(properties) > 0 || s.unattended() {
+		slog.Warn("codex app-server: MCP form declined", "server", params.ServerName, "fields", len(properties))
+		reply("decline")
+		return
+	}
+	requestID := string(rawID)
+	toolName, toolInput := mcpApprovalPreview(params.ServerName, params.Message, params.Meta)
+	ch := make(chan core.PermissionResult, 1)
+	s.approvalsMu.Lock()
+	s.pendingApprovals[requestID] = ch
+	s.approvalsMu.Unlock()
+
+	s.flushPendingAsThinking()
+	s.emit(core.Event{Type: core.EventPermissionRequest, RequestID: requestID, ToolName: toolName,
+		ToolInput: toolInput, ToolInputRaw: map[string]any{"server": params.ServerName}})
+
+	go func() {
+		timer := time.NewTimer(5 * time.Minute)
+		defer timer.Stop()
+		var result core.PermissionResult
+		select {
+		case result = <-ch:
+		case <-s.ctx.Done():
+			result = core.PermissionResult{Behavior: "deny"}
+		case <-timer.C:
+			result = core.PermissionResult{Behavior: "deny"}
+		}
+		s.approvalsMu.Lock()
+		delete(s.pendingApprovals, requestID)
+		s.approvalsMu.Unlock()
+		if strings.EqualFold(result.Behavior, "allow") {
+			reply("accept")
+		} else {
+			reply("decline")
+		}
+	}()
+}
+
+// mcpApprovalPreview names the tool ("aisa · batch_use") and shows Codex's
+// question with the arguments the tool will receive.
+func mcpApprovalPreview(server, message string, meta map[string]any) (string, string) {
+	server = strings.TrimPrefix(strings.TrimPrefix(server, "tomako_desktop_user_"), "tomako_desktop_")
+	tool, _ := meta["tool_title"].(string)
+	if tool == "" {
+		tool, _ = meta["tool_name"].(string)
+	}
+	name := "MCP · " + server
+	if tool != "" {
+		name += " · " + tool
+	}
+	preview := strings.TrimSpace(message)
+	if params, ok := meta["tool_params"]; ok && params != nil {
+		if encoded, err := json.MarshalIndent(params, "", "  "); err == nil {
+			preview = strings.TrimSpace(preview + "\n" + string(encoded))
+		}
+	}
+	return name, preview
 }
 
 func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method string, paramsRaw json.RawMessage) {
