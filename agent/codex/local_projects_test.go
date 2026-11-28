@@ -173,3 +173,34 @@ func TestConversationRunsInItsGrantedFolder(t *testing.T) {
 		t.Fatal("an ungranted folder must be refused")
 	}
 }
+
+// Regression: brand workspace agents were created without the desktop options,
+// so granted folders, the machine description and working folders were lost.
+func TestBrandAgentsInheritTheDesktopMachine(t *testing.T) {
+	binDir := t.TempDir()
+	writeFakeCodexScript(t, binDir, "exit 0\n", "exit 0\n")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dir := t.TempDir()
+	resolved, _ := filepath.EvalSymlinks(dir)
+	base, err := New(map[string]any{
+		"work_dir": t.TempDir(), "backend": "app_server", "app_server_url": "stdio", "mode": "workspace",
+		"local_project_dirs": []any{dir}, "local_machine_name": "MacBook-Pro",
+		"local_machine_system": "macOS 15.6", "local_computer_control": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := base.(*Agent).WorkspaceAgentOptions()
+	opts["work_dir"] = t.TempDir()
+	brand, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := brand.(*Agent)
+	if len(got.localProjectDirs) != 1 || got.localProjectDirs[0] != resolved {
+		t.Fatalf("granted folders = %v", got.localProjectDirs)
+	}
+	if got.localMachine == nil || got.localMachine.Name != "MacBook-Pro" || !got.localMachine.ComputerControl {
+		t.Fatalf("machine = %+v", got.localMachine)
+	}
+}

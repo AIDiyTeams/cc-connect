@@ -650,6 +650,16 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	if a.memoryInstructions != "" {
 		opts["memory_instructions"] = a.memoryInstructions
 	}
+	// Brand agents on a desktop machine keep its granted folders and its
+	// description; without them a conversation could not work in a folder.
+	if len(a.localProjectDirs) > 0 {
+		opts["local_project_dirs"] = append([]string(nil), a.localProjectDirs...)
+	}
+	if m := a.localMachine; m != nil {
+		opts["local_machine_name"] = m.Name
+		opts["local_machine_system"] = m.System
+		opts["local_computer_control"] = m.ComputerControl
+	}
 	return opts
 }
 
