@@ -858,6 +858,7 @@ func (s *appServerSession) Send(prompt string, images []core.ImageAttachment, fi
 		return fmt.Errorf("codex app-server turn/start returned empty turn id")
 	}
 	s.emitLifecycle("agent_turn_started", time.Since(turnStartedAt))
+	s.reportDesktopActivity("turn_started", false, "")
 
 	s.stateMu.Lock()
 	s.currentTurn = resp.Turn.ID
@@ -2906,6 +2907,7 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			case notif.Turn.Error != nil && strings.TrimSpace(notif.Turn.Error.Message) != "":
 				turnErr = fmt.Errorf("codex app-server turn failed: %s", notif.Turn.Error.Message)
 			case notif.Turn.Status == "interrupted" && s.endRequestedInterrupt(notif.Turn.ID):
+				s.reportDesktopActivity("turn_ended", false, "")
 				return
 			case notif.Turn.Status == "failed", notif.Turn.Status == "interrupted":
 				turnErr = fmt.Errorf("codex app-server turn %s", notif.Turn.Status)
@@ -3800,6 +3802,7 @@ func (s *appServerSession) flushPendingAsText() {
 }
 
 func (s *appServerSession) emit(event core.Event) {
+	s.reportDesktopEvent(event)
 	select {
 	case s.events <- event:
 	default:
