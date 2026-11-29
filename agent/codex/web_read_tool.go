@@ -68,6 +68,9 @@ func acquireWebReadSlots(ctx context.Context, count int) (func(), error) {
 var webReadEnvKeys = map[string]bool{
 	"PATH": true, "HOME": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true, "TZ": true,
 	"TMPDIR": true, "SKILLS_OL_DIR": true, "PLAYWRIGHT_BROWSERS_PATH": true, "NODE_PATH": true,
+	// Desktop only: the person's proxy (Clash, Surge) may answer DNS with 198.18.0.0/15
+	// addresses; brand-http.mjs then allows that benchmark range, never private ones.
+	"TOMAKO_ALLOW_FAKE_IP_DNS": true, "TOMAKO_TOOLS_DIR": true,
 }
 
 func webReadDynamicTool() map[string]any {

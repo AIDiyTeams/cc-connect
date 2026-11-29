@@ -39,3 +39,23 @@ func TestDesktopToolsComeFromTheAppAndItsRuntime(t *testing.T) {
 		t.Fatal("the desktop runtime is not used")
 	}
 }
+
+// A desktop behind a fake-IP proxy must be able to read public pages.
+func TestWebReaderSeesTheFakeIPSetting(t *testing.T) {
+	t.Setenv("TOMAKO_ALLOW_FAKE_IP_DNS", "1")
+	t.Setenv("TOMAKO_DESKTOP_SECRET", "x")
+	env := webReadEnv()
+	found := false
+	for _, entry := range env {
+		if entry == "TOMAKO_ALLOW_FAKE_IP_DNS=1" {
+			found = true
+		}
+		if entry == "TOMAKO_DESKTOP_SECRET=x" {
+			t.Fatal("unlisted variables must not reach the reader")
+		}
+	}
+	if !found {
+		t.Fatal("the fake-IP setting does not reach the reader")
+	}
+}
+
