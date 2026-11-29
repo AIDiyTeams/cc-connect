@@ -2886,6 +2886,15 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			s.handleItemCompleted(notif.Item)
 		}
 
+	case "turn/diff/updated":
+		var notif struct {
+			TurnID string `json:"turnId"`
+			Diff   string `json:"diff"`
+		}
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+			s.recordTurnChanges(notif.TurnID, notif.Diff)
+		}
+
 	case "turn/completed":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
