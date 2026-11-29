@@ -273,6 +273,11 @@ type SessionRuntime struct {
 	// AIsa capability. Regular searches keep the research route. Trusted
 	// control-plane metadata only; ignored outside public research.
 	ResearchSearchSupplement bool `json:"research_search_supplement,omitempty"`
+	// ResearchExternalData adds the read-only tomako_external_data tool to a
+	// public-research turn (first visit or ordinary): Portal's ExternalData
+	// discover/describe/execute/read through this turn's machine capability.
+	// Trusted control-plane metadata only; ignored outside public research.
+	ResearchExternalData bool `json:"research_external_data,omitempty"`
 }
 
 const ToolProfilePublicResearch = "public_research"

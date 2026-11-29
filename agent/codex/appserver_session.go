@@ -965,7 +965,8 @@ func (s *appServerSession) SetSessionRuntime(runtime core.SessionRuntime) error 
 	s.taskRuntimeEnvFile = envFile
 	searchChanged := s.webSearch != normalizeWebSearch(runtime.WebSearch)
 	profileChanged := s.runtime.Unattended() != runtime.Unattended() || s.runtime.ToolProfile != runtime.ToolProfile || s.runtime.FirstVisitSearch != runtime.FirstVisitSearch ||
-		s.runtime.ResearchSearchSupplement != runtime.ResearchSearchSupplement
+		s.runtime.ResearchSearchSupplement != runtime.ResearchSearchSupplement ||
+		researchExternalDataEnabled(s.runtime) != researchExternalDataEnabled(runtime)
 	previousReasoningCapability := needsReasoningCapability(s.model, s.effort)
 	s.runtime = runtime
 	// A CMO turn may need the team coordination fallback below its policy.
@@ -1561,8 +1562,24 @@ func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRa
 		s.writeDynamicToolResponse(rawID, false, "invalid tool arguments")
 		return
 	}
-	if s.publicResearch() && params.Tool != webSearchToolName && params.Tool != webReadToolName {
+	if s.publicResearch() && params.Tool != webSearchToolName && params.Tool != webReadToolName &&
+		(params.Tool != externalDataToolName || !s.researchExternalData()) {
 		s.writeDynamicToolResponse(rawID, false, "this research turn only permits public search and page reading")
+		return
+	}
+	if params.Tool == externalDataToolName {
+		if !s.researchExternalData() {
+			s.writeDynamicToolResponse(rawID, false, "external data is not available for this task")
+			return
+		}
+		go func() {
+			result, err := s.callExternalData(params.Arguments)
+			if err != nil {
+				s.writeDynamicToolResponse(rawID, false, err.Error())
+				return
+			}
+			s.writeDynamicToolResponse(rawID, true, result)
+		}()
 		return
 	}
 	if params.Tool == formToolName {

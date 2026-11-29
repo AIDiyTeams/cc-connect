@@ -50,6 +50,22 @@ func (s *appServerSession) searchSupplementAllowed() bool {
 	return s.firstVisitSearch() || s.researchSearchSupplement()
 }
 
+// researchExternalDataMarker pins a research thread that was created with the
+// tomako_external_data tool. It follows any search marker as the last line.
+const researchExternalDataMarker = "[tomako_tool:external_data/v1]"
+
+// researchExternalData reports a public-research turn (first visit or ordinary)
+// that Portal allowed to read ExternalData through the turn's machine capability.
+func (s *appServerSession) researchExternalData() bool {
+	s.runtimeMu.RLock()
+	defer s.runtimeMu.RUnlock()
+	return researchExternalDataEnabled(s.runtime)
+}
+
+func researchExternalDataEnabled(runtime core.SessionRuntime) bool {
+	return runtime.ToolProfile == core.ToolProfilePublicResearch && runtime.ResearchExternalData
+}
+
 func (s *appServerSession) publicResearch() bool {
 	s.runtimeMu.RLock()
 	defer s.runtimeMu.RUnlock()
@@ -89,7 +105,9 @@ func (s *appServerSession) resumedResearchProfileChanged(threadID, path string) 
 	// existing Test threads can also return to the ordinary execution tools.
 	legacyBase := strings.TrimPrefix(publicResearchBaseInstructions, publicResearchProfileMarker+"\n")
 	wasResearch := strings.HasPrefix(base, publicResearchProfileMarker+"\n") || base == legacyBase
-	return wasResearch != s.publicResearch() || strings.HasSuffix(base, "\n"+firstVisitSearchMarker) != s.firstVisitSearch() ||
+	hadExternalData := strings.HasSuffix(base, "\n"+researchExternalDataMarker)
+	base = strings.TrimSuffix(base, "\n"+researchExternalDataMarker)
+	return wasResearch != s.publicResearch() || hadExternalData != s.researchExternalData() || strings.HasSuffix(base, "\n"+firstVisitSearchMarker) != s.firstVisitSearch() ||
 		strings.HasSuffix(base, "\n"+researchSupplementMarker) != s.researchSearchSupplement()
 }
 
@@ -120,6 +138,9 @@ func (s *appServerSession) applyPublicResearchProfile(params, config map[string]
 	}
 	if s.webReadToolAvailable() {
 		tools = append(tools, s.webReadThreadTool())
+	}
+	if s.researchExternalData() {
+		tools = append(tools, externalDataDynamicTool())
 	}
 	params["dynamicTools"] = tools
 	s.threadTeamTool.Store(false)

@@ -210,14 +210,18 @@ func (s *appServerSession) baseInstructionsOverride() string {
 	if !managed {
 		return ""
 	}
-	if s.firstVisitSearch() {
-		return publicResearchBaseInstructions + "\n" + firstVisitSearchMarker
-	}
-	if s.researchSearchSupplement() {
-		return publicResearchBaseInstructions + "\n" + researchSupplementMarker
-	}
 	if s.publicResearch() {
-		return publicResearchBaseInstructions
+		// Markers pin the thread's tool shape for resume; see resumedResearchProfileChanged.
+		base := publicResearchBaseInstructions
+		if s.firstVisitSearch() {
+			base += "\n" + firstVisitSearchMarker
+		} else if s.researchSearchSupplement() {
+			base += "\n" + researchSupplementMarker
+		}
+		if s.researchExternalData() {
+			base += "\n" + researchExternalDataMarker
+		}
+		return base
 	}
 	text, err := publicConversationBaseInstructions()
 	if err != nil {
