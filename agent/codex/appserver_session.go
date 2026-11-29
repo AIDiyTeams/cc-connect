@@ -1104,6 +1104,8 @@ func (s *appServerSession) SupportsDeveloperInstructions() bool { return true }
 // turn/start collaboration settings emit developer-role context updates while
 // retaining the same thread and its history. They also override model/effort,
 // so repeat the effective values rather than selecting a preset's defaults.
+const defaultModePrefix = "You are in Default mode. The following current application instructions replace earlier application instructions in this collaboration-mode block and remain in effect until replaced by later collaboration instructions.\n\n"
+
 func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 	s.runtimeMu.RLock()
 	defer s.runtimeMu.RUnlock()
@@ -1121,6 +1123,7 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 		return nil
 	}
 	var instructions any
+	plan := s.localMachine.planMode()
 	policy := s.runtime.DeveloperInstructions
 	if local != "" {
 		policy = strings.TrimRight(local+"\n\n"+policy, "\n")
@@ -1132,7 +1135,7 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 		policy = teamCoordinationHelperFallback + "\n\n" + policy
 	}
 	if policy != "" {
-		prefix := "You are in Default mode. The following current application instructions replace earlier application instructions in this collaboration-mode block and remain in effect until replaced by later collaboration instructions.\n\n"
+		prefix := defaultModePrefix
 		// Describe only the directory prepared for this fenced workspace. A
 		// resumed thread may report another cwd; never advertise its old path.
 		if tmpDir := envValue(s.extraEnv, "TMPDIR"); s.runtime.ToolProfile != core.ToolProfilePublicResearch && strings.TrimSpace(s.permissionsProfile) != "" &&
@@ -1150,14 +1153,22 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 				prefix += fmt.Sprintf("Scratch files: use unique paths under %q (TMPDIR), the prepared workspace temporary directory shared by shell and view_image. /tmp is command-local and disappears. Keep deliverables in their intended locations.\n\n", tmpDir)
 			}
 		}
+		if plan {
+			// Codex's Plan mode rules lead; the application's instructions follow them.
+			prefix = planModeTemplate + planModeApplicationHeading + strings.TrimPrefix(prefix, defaultModePrefix)
+		}
 		instructions = prefix + policy
 	}
 	var effort any
 	if s.effort != "" {
 		effort = s.effort
 	}
+	mode := "default"
+	if plan {
+		mode = "plan"
+	}
 	return map[string]any{
-		"mode": "default",
+		"mode": mode,
 		"settings": map[string]any{
 			"model":            s.model,
 			"reasoning_effort": effort,
@@ -3132,6 +3143,24 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		if text != "" {
 			s.emit(core.Event{Type: core.EventThinking, Content: text, ContentKind: reasoningKind(item)})
 		}
+
+	case "plan":
+		// Plan mode ends a turn with the proposed plan as its own item, outside
+		// the agent's message. It is the answer the person asked for.
+		text, _ := item["text"].(string)
+		if strings.TrimSpace(text) == "" {
+			return
+		}
+		s.flushPendingAsThinking()
+		s.stateMu.Lock()
+		prefix := ""
+		if s.lastFinalItem != "" && s.lastFinalItem != itemID || s.lastFinalItem == "" && s.replyShownFinal {
+			prefix = "\n\n"
+		}
+		s.lastFinalItem = itemID
+		s.replyShownFinal = true
+		s.stateMu.Unlock()
+		s.emit(core.Event{Type: core.EventText, TraceID: itemID, Content: prefix + text, ResponseSource: "native_final"})
 
 	case "agentMessage":
 		s.stateMu.Lock()
