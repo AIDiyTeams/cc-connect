@@ -68,7 +68,7 @@ func externalDataDynamicTool() map[string]any {
 				"query":            str("discover: the data you need in natural language, e.g. \"US search volume and keyword difficulty for a keyword list\"."),
 				"provider":         str("discover: optional Tomako source ID such as semrush or dataforseo."),
 				"operationId":      str("describe/execute: an operationId returned by discover."),
-				"arguments":        map[string]any{"type": "object", "description": "describe: optional filled arguments to get a quote. execute: the arguments the contract requires."},
+				"arguments":        map[string]any{"type": "object", "description": "describe: optional filled arguments to get a quote. execute: exactly the object describe's arguments_schema accepts, keeping its top-level keys and nesting (for example request fields go inside body when the schema has body, and some providers take body as an array of tasks). Re-run describe with the same arguments to check them before execute."},
 				"view":             map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "describe: compact (default) omits only the response schema documentation; full returns the whole contract."},
 				"requestId":        str("execute: a stable unique ID for this logical query; reuse it to check an uncertain request, never replace it."),
 				"contractRevision": str("execute: the contractRevision from describe."),
