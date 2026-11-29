@@ -107,3 +107,48 @@ func linkPlatformSkills(codexHome, sharedDir string) error {
 	}
 	return nil
 }
+
+// The pack also carries the desktop edition of the platform rules that a cloud
+// workspace reads as AGENTS.md. A desktop conversation may work in the person's
+// own folder, so the rules go into the brand's Codex home AGENTS.md, which
+// Codex reads whatever the working folder; the person's own ~/.codex/AGENTS.md
+// follows them, re-read at every session start.
+
+const (
+	desktopRulesFile   = "desktop-rules.md"
+	desktopRulesMarker = "<!-- Tomako desktop rules, written by cc-connect from the app's tool pack -->"
+)
+
+func writeDesktopAgents(codexHome, sharedDir, userCodexHome string) error {
+	if codexHome == "" || sharedDir == "" {
+		return nil
+	}
+	if names, err := readPlatformSkills(sharedDir); err != nil || names == nil {
+		return err // no manifest: not a desktop pack
+	}
+	target := filepath.Join(codexHome, "AGENTS.md")
+	// Only a link (to the person's own file) or a file written here is replaced.
+	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink == 0 {
+		data, err := os.ReadFile(target)
+		if err != nil || !strings.HasPrefix(string(data), desktopRulesMarker) {
+			return err
+		}
+	}
+	rules, err := os.ReadFile(filepath.Join(sharedDir, desktopRulesFile))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	content := desktopRulesMarker + "\n\n" + strings.TrimRight(string(rules), "\n") + "\n"
+	if userCodexHome != "" && filepath.Clean(userCodexHome) != filepath.Clean(codexHome) {
+		if own, err := os.ReadFile(filepath.Join(userCodexHome, "AGENTS.md")); err == nil && strings.TrimSpace(string(own)) != "" {
+			content += "\n\n# 用户自己的 Codex 说明（~/.codex/AGENTS.md）\n\n" + string(own)
+		}
+	}
+	if current, err := os.ReadFile(target); err == nil && string(current) == content {
+		return nil
+	}
+	return writeFileAtomic(target, []byte(content), 0o600)
+}

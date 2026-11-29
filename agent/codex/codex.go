@@ -495,6 +495,9 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 			if err := linkPlatformSkills(codexHome, sharedSkillsDir); err != nil {
 				slog.Warn("codex: failed to link the app's platform skills", "codex_home", codexHome, "error", err)
 			}
+			if err := writeDesktopAgents(codexHome, sharedSkillsDir, localMachine.UserCodexHome); err != nil {
+				slog.Warn("codex: failed to write the desktop platform rules", "codex_home", codexHome, "error", err)
+			}
 			if err := linkUserCodexAssets(codexHome, localMachine.UserCodexHome); err != nil {
 				slog.Warn("codex: failed to link the person's Codex skills", "codex_home", codexHome, "error", err)
 			}

@@ -3,6 +3,7 @@ package codex
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -79,5 +80,69 @@ func TestLinkPlatformSkills_CloudHostWithoutManifestIsUntouched(t *testing.T) {
 		if err := linkPlatformSkills(home, pack); err == nil {
 			t.Fatalf("manifest %s should be refused", manifest)
 		}
+	}
+}
+
+func TestWriteDesktopAgents_RulesThenPersonsOwnAndNeverTheirFile(t *testing.T) {
+	pack, home, user := t.TempDir(), t.TempDir(), t.TempDir()
+	writePlatformPack(t, pack, `{"version":1,"skills":[]}`)
+	if err := os.WriteFile(filepath.Join(pack, desktopRulesFile), []byte("# Tomako 桌面端\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	own := filepath.Join(user, "AGENTS.md")
+	if err := os.WriteFile(own, []byte("my rules\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// linkUserCodexAssets made the brand's AGENTS.md a link to the person's file.
+	target := filepath.Join(home, "AGENTS.md")
+	if err := os.Symlink(own, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDesktopAgents(home, pack, user); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(target)
+	text := string(data)
+	if !strings.HasPrefix(text, desktopRulesMarker) || !strings.Contains(text, "# Tomako 桌面端") || !strings.HasSuffix(text, "my rules\n") ||
+		strings.Index(text, "# Tomako 桌面端") > strings.Index(text, "my rules") {
+		t.Fatalf("rules first, then the person's own instructions:\n%s", text)
+	}
+	if mine, _ := os.ReadFile(own); string(mine) != "my rules\n" {
+		t.Fatalf("the person's own file must not change: %q", mine)
+	}
+	// A later edit of the person's file reaches the next session.
+	if err := os.WriteFile(own, []byte("my new rules\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDesktopAgents(home, pack, user); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(target); !strings.HasSuffix(string(data), "my new rules\n") {
+		t.Fatalf("the person's edit should be picked up: %s", data)
+	}
+}
+
+func TestWriteDesktopAgents_LeavesOtherFilesAndCloudHostsAlone(t *testing.T) {
+	pack, home := t.TempDir(), t.TempDir()
+	writePlatformPack(t, pack, "")
+	if err := os.WriteFile(filepath.Join(pack, desktopRulesFile), []byte("rules"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDesktopAgents(home, pack, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatalf("a pack without a manifest writes nothing: %v", err)
+	}
+	writePlatformPack(t, pack, `{"version":1,"skills":[]}`)
+	other := filepath.Join(home, "AGENTS.md")
+	if err := os.WriteFile(other, []byte("someone else's"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDesktopAgents(home, pack, ""); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(other); string(data) != "someone else's" {
+		t.Fatalf("a file not written by cc-connect must stay: %q", data)
 	}
 }
