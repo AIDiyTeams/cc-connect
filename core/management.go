@@ -258,6 +258,7 @@ func (m *ManagementServer) buildHandler(mux *http.ServeMux) http.Handler {
 	// Bridge
 	mux.HandleFunc(prefix+"/bridge/adapters", m.wrap(m.handleBridgeAdapters))
 	mux.HandleFunc(modelRelayPrefix+"/", m.wrap(m.handleModelRelay))
+	mux.HandleFunc(webSearchRelayPath, m.wrap(m.handleWebSearchRelay))
 
 	// Static file serving for cc-connect-web (SPA)
 	return m.withStaticFallback(mux)
