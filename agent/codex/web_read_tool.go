@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -103,15 +102,7 @@ func (s *appServerSession) webReadScript() string {
 }
 
 func (s *appServerSession) webReaderScript(name string) string {
-	for _, entry := range core.MergeEnv(os.Environ(), s.extraEnv) {
-		if root, ok := strings.CutPrefix(entry, "SKILLS_OL_DIR="); ok && root != "" {
-			path := filepath.Join(root, name)
-			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
-				return path
-			}
-		}
-	}
-	return ""
+	return s.toolScript(name)
 }
 
 // webReadToolAvailable: conversations can read public pages; dedicated analysis
@@ -266,7 +257,7 @@ func (s *appServerSession) acquireWebReader() (func(), error) {
 func (s *appServerSession) runWebReader(args []string, limit int) (string, bool, error) {
 	ctx, cancel := context.WithTimeout(s.ctx, webReadTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "node", args...)
+	cmd := exec.CommandContext(ctx, toolNode(), args...)
 	cmd.Dir = s.workDir
 	cmd.Env = webReadEnv()
 	if s.permissionsProfile != "" && s.sandboxScratchDir == "" {

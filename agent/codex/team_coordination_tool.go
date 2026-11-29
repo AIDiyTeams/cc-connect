@@ -519,7 +519,7 @@ func (s *appServerSession) prepareTeamCoordination(arguments map[string]any) (*t
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(ctx, teamCoordinationTimeout)
-	cmd := exec.CommandContext(ctx, "node", append([]string{script, operation}, args...)...)
+	cmd := exec.CommandContext(ctx, toolNode(), append([]string{script, operation}, args...)...)
 	// The helper's own trusted directory, never a workspace the Agent can write.
 	cmd.Dir = filepath.Dir(script)
 	cmd.Env = core.MergeEnv(os.Environ(), append(append([]string(nil), s.extraEnv...),

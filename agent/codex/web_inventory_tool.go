@@ -289,7 +289,7 @@ func (s *appServerSession) readWebInventory(arguments map[string]any) (string, e
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 35*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "node", script)
+	cmd := exec.CommandContext(ctx, toolNode(), script)
 	prepareCmdForKill(cmd)
 	cmd.Cancel = func() error { return forceKillCmd(cmd) }
 	cmd.WaitDelay = time.Second

@@ -174,7 +174,7 @@ func (s *appServerSession) prepareBrowserTool(arguments map[string]any) (*browse
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(ctx, browserToolTimeout)
-	cmd := exec.CommandContext(ctx, "node", script)
+	cmd := exec.CommandContext(ctx, toolNode(), script)
 	// The helper's own trusted directory, never a workspace the Agent can write.
 	cmd.Dir = filepath.Dir(script)
 	cmd.Env = core.MergeEnv(os.Environ(), append(append([]string(nil), s.extraEnv...), "TOMAKO_TASK_ENV_FILE="+path))
