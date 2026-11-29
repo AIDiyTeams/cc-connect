@@ -1309,12 +1309,16 @@ func (s *appServerSession) handleMcpElicitation(rawID json.RawMessage, paramsRaw
 		reply("decline")
 		return
 	}
-	if properties, _ := params.RequestedSchema["properties"].(map[string]any); len(properties) > 0 || s.unattended() {
-		slog.Warn("codex app-server: MCP form declined", "server", params.ServerName, "fields", len(properties))
+	if s.unattended() {
+		// Nobody is there to answer; the tool is told so instead of waiting.
 		reply("decline")
 		return
 	}
 	requestID := string(rawID)
+	if properties, _ := params.RequestedSchema["properties"].(map[string]any); len(properties) > 0 {
+		s.handleMcpForm(rawID, requestID, params.ServerName, params.Message, params.RequestedSchema, reply)
+		return
+	}
 	toolName, toolInput := mcpApprovalPreview(params.ServerName, params.Message, params.Meta)
 	ch := make(chan core.PermissionResult, 1)
 	s.approvalsMu.Lock()
@@ -1344,6 +1348,44 @@ func (s *appServerSession) handleMcpElicitation(rawID json.RawMessage, paramsRaw
 		} else {
 			reply("decline")
 		}
+	}()
+}
+
+// handleMcpForm shows a tool's question on the form card and answers the tool
+// with the person's typed values, or tells it the request was cancelled.
+func (s *appServerSession) handleMcpForm(rawID json.RawMessage, requestID, server, message string, schema map[string]any, reply func(string)) {
+	form, questions, fields, ok := mcpForm(server, message, schema)
+	if !ok {
+		slog.Warn("codex app-server: MCP form declined, its schema is not a flat form", "server", server)
+		reply("decline")
+		return
+	}
+	ch := make(chan core.PermissionResult, 1)
+	s.approvalsMu.Lock()
+	s.pendingApprovals[requestID] = ch
+	s.approvalsMu.Unlock()
+
+	s.flushPendingAsThinking()
+	s.emit(core.Event{Type: core.EventPermissionRequest, RequestID: requestID, ToolName: "AskUserQuestion", ToolInput: form.Title,
+		ToolInputRaw: map[string]any{"form": form, "questions": questions, "server": server}, Questions: questions, Form: &form})
+
+	go func() {
+		var result core.PermissionResult
+		select {
+		case result = <-ch:
+		case <-s.ctx.Done():
+			result = core.PermissionResult{Behavior: "deny"}
+		}
+		s.approvalsMu.Lock()
+		delete(s.pendingApprovals, requestID)
+		s.approvalsMu.Unlock()
+		content, answered := mcpFormContent(questions, fields, result)
+		if !answered {
+			reply("cancel")
+			return
+		}
+		_ = s.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID,
+			"result": map[string]any{"action": "accept", "content": content, "_meta": nil}})
 	}()
 }
 
