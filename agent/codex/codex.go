@@ -492,6 +492,9 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 			slog.Warn("codex: failed to inherit global config into per-user codex_home", "codex_home", codexHome, "error", err)
 		}
 		if localMachine != nil {
+			if err := linkPlatformSkills(codexHome, sharedSkillsDir); err != nil {
+				slog.Warn("codex: failed to link the app's platform skills", "codex_home", codexHome, "error", err)
+			}
 			if err := linkUserCodexAssets(codexHome, localMachine.UserCodexHome); err != nil {
 				slog.Warn("codex: failed to link the person's Codex skills", "codex_home", codexHome, "error", err)
 			}
