@@ -54,23 +54,55 @@ func TestDesktopPlanModeSendsCodexPlanRulesWithTheApplicationPolicy(t *testing.T
 	}
 }
 
-// Codex hands the proposed plan over as its own item; it is the reply.
-func TestProposedPlanIsShownAsTheReply(t *testing.T) {
+// Codex cuts the proposed plan out of the agent's message and hands it over
+// as its own item. The reply must carry it where the Agent wrote it, inside
+// the element the application has the Agent wrap its reply in.
+func TestProposedPlanGoesBackIntoTheReply(t *testing.T) {
 	s := desktopSessionWithState(t, `{"planMode":true}`)
-	s.handleItemCompleted(map[string]any{"type": "plan", "id": "plan-1", "text": "1. Change the headline\n2. Add the FAQ"})
-	s.handleItemCompleted(map[string]any{"type": "plan", "id": "plan-2", "text": "   "})
-	select {
-	case event := <-s.events:
-		if event.Type != core.EventText || event.Content != "1. Change the headline\n2. Add the FAQ" || event.ResponseSource != "native_final" {
-			t.Fatalf("event = %+v", event)
-		}
-	default:
-		t.Fatal("the plan was not shown")
-	}
+	plan := "# Change the headline\n\n1. Edit index.html"
+	s.handleItemCompleted(map[string]any{"type": "plan", "id": "plan-1", "text": plan})
 	if len(s.events) != 0 {
-		t.Fatal("an empty plan must not produce a reply")
+		t.Fatal("the plan waits for the message it belongs to")
 	}
-	if !s.replyShownFinal {
-		t.Fatal("a plan counts as the turn's answer")
+	s.handleItemCompleted(map[string]any{"type": "agentMessage", "id": "msg-1", "phase": "final_answer",
+		"text": "<title>{\"title\":\"Plan\"}</title>\n<public_response>\n</public_response>"})
+	event := <-s.events
+	want := "<title>{\"title\":\"Plan\"}</title>\n<public_response>\n" + plan + "\n</public_response>"
+	if event.Type != core.EventText || event.Content != want || event.ResponseSource != "native_final" {
+		t.Fatalf("reply = %q", event.Content)
+	}
+	if s.proposedPlan != "" {
+		t.Fatal("the plan is used once")
+	}
+
+	for name, c := range map[string][2]string{
+		"no wrapper":      {"Here is the plan.", "Here is the plan.\n\n" + plan},
+		"empty message":   {"", plan},
+		"filled wrappers": {"<a>x</a><b>y</b>", "<a>x</a><b>y</b>\n\n" + plan},
+		"stray closing":   {"x </ y", "x </ y\n\n" + plan},
+	} {
+		if got := withProposedPlan(c[0], plan); got != c[1] {
+			t.Fatalf("%s: %q", name, got)
+		}
+	}
+	if withProposedPlan("unchanged", "  ") != "unchanged" {
+		t.Fatal("no plan, no change")
+	}
+}
+
+// A plan whose message never arrives is still the turn's answer.
+func TestProposedPlanWithoutAMessageEndsTheTurnAsTheReply(t *testing.T) {
+	s := desktopSessionWithState(t, `{"planMode":true}`)
+	s.currentTurn = "turn-1"
+	s.handleItemCompleted(map[string]any{"type": "plan", "id": "plan-1", "text": "1. Do the thing"})
+	s.completeTurn("turn-1", nil)
+	var texts []string
+	for len(s.events) > 0 {
+		if event := <-s.events; event.Type == core.EventText {
+			texts = append(texts, event.Content)
+		}
+	}
+	if len(texts) != 1 || texts[0] != "1. Do the thing" {
+		t.Fatalf("texts = %q", texts)
 	}
 }

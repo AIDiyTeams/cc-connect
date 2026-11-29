@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"os"
+	"strings"
 )
 
 // Plan mode on a desktop machine: the Agent explores and proposes a plan, and
@@ -37,4 +38,30 @@ func (m *localMachine) planMode() bool {
 		PlanMode bool `json:"planMode"`
 	}
 	return json.Unmarshal(data, &state) == nil && state.PlanMode
+}
+
+// withProposedPlan puts the plan back into the agent's final message. The
+// application may have the Agent wrap its reply in an element of its own; Codex
+// cuts the proposed plan out of the message and leaves that element empty, so
+// the plan goes into the last empty element. Without one it follows the text.
+func withProposedPlan(message, plan string) string {
+	if strings.TrimSpace(plan) == "" {
+		return message
+	}
+	for end := strings.LastIndex(message, "</"); end >= 0; end = strings.LastIndex(message[:end], "</") {
+		close := strings.IndexByte(message[end:], '>')
+		if close < 0 {
+			continue
+		}
+		open := "<" + message[end+2:end+close] + ">"
+		start := strings.LastIndex(message[:end], open)
+		if start < 0 || strings.TrimSpace(message[start+len(open):end]) != "" {
+			continue
+		}
+		return message[:start+len(open)] + "\n" + plan + "\n" + message[end:]
+	}
+	if strings.TrimSpace(message) == "" {
+		return plan
+	}
+	return strings.TrimRight(message, "\n") + "\n\n" + plan
 }

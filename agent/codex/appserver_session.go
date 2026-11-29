@@ -250,6 +250,7 @@ type appServerSession struct {
 	// Resumed threads may retain a previous turn's collaboration instructions.
 	// A later unscoped turn must explicitly restore Codex's built-in default.
 	developerInstructionsManaged bool
+	proposedPlan                 string // plan mode: the plan item of this turn, until its message arrives
 	// Folders on the user's machine granted from the desktop app; see local_projects.go.
 	localProjectDirs []string
 	// The user's computer when running in the desktop app; nil on cloud hosts.
@@ -2916,6 +2917,7 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
 			s.stateMu.Lock()
 			s.currentTurn = notif.Turn.ID
+			s.proposedPlan = ""
 			s.pendingMsgs = s.pendingMsgs[:0]
 			s.commentaryItems = nil
 			s.commentaryStreams = nil
@@ -3145,22 +3147,15 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		}
 
 	case "plan":
-		// Plan mode ends a turn with the proposed plan as its own item, outside
-		// the agent's message. It is the answer the person asked for.
+		// Plan mode ends a turn with the proposed plan as its own item: Codex
+		// cuts it out of the agent's message, which follows. It is kept until
+		// that message arrives so it lands where the Agent wrote it.
 		text, _ := item["text"].(string)
-		if strings.TrimSpace(text) == "" {
-			return
+		if strings.TrimSpace(text) != "" {
+			s.stateMu.Lock()
+			s.proposedPlan = text
+			s.stateMu.Unlock()
 		}
-		s.flushPendingAsThinking()
-		s.stateMu.Lock()
-		prefix := ""
-		if s.lastFinalItem != "" && s.lastFinalItem != itemID || s.lastFinalItem == "" && s.replyShownFinal {
-			prefix = "\n\n"
-		}
-		s.lastFinalItem = itemID
-		s.replyShownFinal = true
-		s.stateMu.Unlock()
-		s.emit(core.Event{Type: core.EventText, TraceID: itemID, Content: prefix + text, ResponseSource: "native_final"})
 
 	case "agentMessage":
 		s.stateMu.Lock()
@@ -3196,6 +3191,9 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		s.stateMu.Unlock()
 		if item["phase"] == "final_answer" || knownFinal {
 			s.flushPendingAsThinking()
+			s.stateMu.Lock()
+			text, s.proposedPlan = withProposedPlan(text, s.proposedPlan), ""
+			s.stateMu.Unlock()
 			prose, written := splitWrittenToolCall(text)
 			s.stateMu.Lock()
 			if written {
@@ -3595,6 +3593,17 @@ func rpcIDToInt64(v any) (int64, bool) {
 }
 
 func (s *appServerSession) completeTurn(turnID string, turnErr error) {
+	// A plan whose message never came is still the turn's answer.
+	s.stateMu.Lock()
+	plan := s.proposedPlan
+	s.proposedPlan = ""
+	if plan != "" && turnErr == nil {
+		s.replyShownFinal = true
+	}
+	s.stateMu.Unlock()
+	if plan != "" && turnErr == nil {
+		s.emit(core.Event{Type: core.EventText, Content: plan, ResponseSource: "native_final"})
+	}
 	voiceResult := ""
 	if turnErr == nil && s.isUserVoiceJudgmentRuntime() {
 		voiceResult, turnErr = s.userVoiceJudgmentResult()
