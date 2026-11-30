@@ -368,8 +368,19 @@ func TestWebInventorySchemaUsesExclusiveSourcesWithoutOutputKnobs(t *testing.T) 
 			t.Fatalf("model still controls %s", key)
 		}
 	}
-	if modes, ok := schema["oneOf"].([]map[string]any); !ok || len(modes) != 4 {
-		t.Fatal("schema does not require exactly one source")
+	// Anthropic's native API rejects top-level combinators; the host enforces one source instead.
+	for _, key := range []string{"oneOf", "anyOf", "allOf"} {
+		if _, ok := schema[key]; ok {
+			t.Fatalf("top-level %s is rejected by Anthropic tool input_schema", key)
+		}
+	}
+	if desc, _ := schema["description"].(string); !strings.Contains(desc, "exactly one of urls, sourceFile, receipt or discover") {
+		t.Fatal("schema does not state the one-source rule")
+	}
+	for _, input := range []map[string]any{{}, {"urls": []any{"https://public.example/"}, "receipt": map[string]any{"path": "a", "sha256": strings.Repeat("a", 64)}}} {
+		if _, _, err := webInventoryInput(input); err == nil || !strings.Contains(err.Error(), "exactly one of") {
+			t.Fatalf("host accepted %v without exactly one source: %v", input, err)
+		}
 	}
 }
 
