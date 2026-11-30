@@ -519,7 +519,7 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 	}
 
 	if backend == "app_server" {
-		session, err := newAppServerSession(ctx, appServerURL, workDir, model, reasoningEffort, mode, permissionsProfile, sessionID, baseURL, provName, extraEnv, codexHome, runtime)
+		session, err := newAppServerSession(ctx, localMachine, appServerURL, workDir, model, reasoningEffort, mode, permissionsProfile, sessionID, baseURL, provName, extraEnv, codexHome, runtime)
 		if err == nil && permissionsProfile == "" {
 			session.localProjectDirs = localProjectDirs
 			session.localMachine = localMachine

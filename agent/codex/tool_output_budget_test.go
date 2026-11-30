@@ -24,7 +24,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 }
 `)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	s, err := newAppServerSession(context.Background(), "", dir, model, "medium", "", "", "", "", "custom", nil, "", runtime)
+	s, err := newAppServerSession(context.Background(), nil, "", dir, model, "medium", "", "", "", "", "custom", nil, "", runtime)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -508,7 +508,7 @@ done
 			writeFakeCodexScript(t, workDir, script, "")
 			t.Setenv("PATH", workDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			startup := cmoRuntime()
-			s, err := newAppServerSession(context.Background(), "", workDir, "test-model", "low", "", "", tc.resumeID, "", "",
+			s, err := newAppServerSession(context.Background(), nil, "", workDir, "test-model", "low", "", "", tc.resumeID, "", "",
 				[]string{"SKILLS_OL_DIR=" + skills}, "", startup)
 			if err != nil {
 				t.Fatal(err)

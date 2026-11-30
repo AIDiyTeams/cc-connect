@@ -157,7 +157,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 `)
 	t.Setenv("PATH", workDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	r := core.SessionRuntime{Scene: "growth_opportunity_user_voice_plan", GatewayModel: "tomako/gpt-5.6-sol", ReasoningEffort: "high", WebSearch: "live"}
-	s, err := newAppServerSession(context.Background(), "", workDir, "old-model", "low", "", "", "", "", "custom", []string{"CC_TEST_STARTUP_ARGS=" + capture}, "", r)
+	s, err := newAppServerSession(context.Background(), nil, "", workDir, "old-model", "low", "", "", "", "", "custom", []string{"CC_TEST_STARTUP_ARGS=" + capture}, "", r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +279,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 `)
 	t.Setenv("PATH", workDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	r := core.SessionRuntime{GatewayModel: "tomako/deepseek-v4-flash-vision-exp", ReasoningEffort: "high", WebSearch: "disabled"}
-	s, err := newAppServerSession(context.Background(), "", workDir, "old-model", "low", "", "", "", "", "custom", []string{"CC_TEST_STARTUP_ARGS=" + capture}, "", r)
+	s, err := newAppServerSession(context.Background(), nil, "", workDir, "old-model", "low", "", "", "", "", "custom", []string{"CC_TEST_STARTUP_ARGS=" + capture}, "", r)
 	if err != nil {
 		t.Fatal(err)
 	}

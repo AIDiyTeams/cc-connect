@@ -55,7 +55,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 	t.Setenv("DEEPSEEK_API_KEY", "provider-secret")
 	t.Setenv(webSearchConfigEnv, "/secrets/web-search.env")
 	t.Setenv("XAI_API_KEY", "x-search-key")
-	s, err := newAppServerSession(context.Background(), "", workDir, "", "", "", "", "", "", "", []string{"CC_TEST_ENV_NAMES=" + capture}, "",
+	s, err := newAppServerSession(context.Background(), nil, "", workDir, "", "", "", "", "", "", "", []string{"CC_TEST_ENV_NAMES=" + capture}, "",
 		core.SessionRuntime{TaskID: "cmsg-a", WorkspaceID: "ws-a", BrandID: "b-a", ChatSessionID: "csess-a"})
 	if err != nil {
 		t.Fatal(err)

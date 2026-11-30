@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -178,7 +179,16 @@ func TestConversationRunsInItsGrantedFolder(t *testing.T) {
 // so granted folders, the machine description and working folders were lost.
 func TestBrandAgentsInheritTheDesktopMachine(t *testing.T) {
 	binDir := t.TempDir()
-	writeFakeCodexScript(t, binDir, "exit 0\n", "exit 0\n")
+	writeFakeCodexScript(t, binDir, `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in *'"method":"initialize"'*) printf '{"id":1,"result":{}}\n' ;; esac
+done
+`, `
+while (($line = [Console]::In.ReadLine()) -ne $null) {
+  if ($line -like '*"method":"initialize"*') { [Console]::Out.WriteLine('{"id":1,"result":{}}') }
+}
+`)
+	t.Setenv("CODEX_HOME", t.TempDir())
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	dir := t.TempDir()
 	resolved, _ := filepath.EvalSymlinks(dir)
@@ -202,6 +212,15 @@ func TestBrandAgentsInheritTheDesktopMachine(t *testing.T) {
 	}
 	if got.localMachine == nil || got.localMachine.Name != "MacBook-Pro" || !got.localMachine.ComputerControl {
 		t.Fatalf("machine = %+v", got.localMachine)
+	}
+	session, err := got.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	args := strings.Join(session.(*appServerSession).cmd.Args, " ")
+	if !strings.Contains(args, "-c mcp_optional_startup_grace_ms=4000") {
+		t.Fatalf("desktop brand app-server lost its MCP startup grace: %s", args)
 	}
 }
 

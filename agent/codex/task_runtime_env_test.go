@@ -187,7 +187,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 		}
 		extraEnv = append(extraEnv, "SKILL_RESULT_API_URL=https://test.tomako.ai")
 	}
-	s, err := newAppServerSession(context.Background(), "", workDir, "test-model", "low", "", permissionsProfile, "thread-existing", "", "", extraEnv, "")
+	s, err := newAppServerSession(context.Background(), nil, "", workDir, "test-model", "low", "", permissionsProfile, "thread-existing", "", "", extraEnv, "")
 	if err != nil {
 		t.Fatal(err)
 	}

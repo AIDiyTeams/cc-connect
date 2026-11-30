@@ -279,7 +279,7 @@ const (
 	appServerUsageRefreshTimeout = 1500 * time.Millisecond
 )
 
-func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode, permissionsProfile, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, startupRuntime ...core.SessionRuntime) (*appServerSession, error) {
+func newAppServerSession(ctx context.Context, machine *localMachine, url, workDir, model, effort, mode, permissionsProfile, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, startupRuntime ...core.SessionRuntime) (*appServerSession, error) {
 	sessionStartedAt := time.Now()
 	sessionCtx, cancel := context.WithCancel(ctx)
 	s := &appServerSession{
@@ -387,7 +387,13 @@ func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode,
 
 	s.startupToolOutputTokens = toolOutputTokensFor(s.model, s.nativeWebModelCatalog)
 	connectStartedAt := time.Now()
-	if err := s.connect(); err != nil {
+	args := s.startupArgs()
+	if machine != nil && !brokerRequired {
+		// Remote desktop connectors can finish discovery after Codex's one-second
+		// default. Give them a shared deadline before the first model request.
+		args = append(args, "-c", "mcp_optional_startup_grace_ms=4000")
+	}
+	if err := s.connect(args); err != nil {
 		s.capabilityBroker.close()
 		removeTaskRuntimeEnv(s.privateCatalogEnvFile)
 		removeTaskRuntimeEnv(s.taskRuntimeEnvFile)
@@ -457,8 +463,8 @@ func (s *appServerSession) startupArgs() []string {
 	return args
 }
 
-func (s *appServerSession) connect() error {
-	cmd := exec.CommandContext(s.ctx, "codex", s.startupArgs()...)
+func (s *appServerSession) connect(args []string) error {
+	cmd := exec.CommandContext(s.ctx, "codex", args...)
 	cmd.Dir = s.workDir
 	env := append([]string(nil), s.extraEnv...)
 	// Node/MCP child tools inherit the app-server environment, not the shell
