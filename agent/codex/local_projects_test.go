@@ -64,7 +64,7 @@ func TestDesktopAgentKnowsItsComputer(t *testing.T) {
 		"local_machine_name": "MacBook-Pro", "local_machine_system": "macOS 15.6", "local_computer_control": true,
 	})
 	got := localMachineInstructions(machine, nil, "", "")
-	for _, want := range []string{"\"MacBook-Pro\"", "macOS 15.6", "not on a Tomako server", "本机 → 添加项目文件夹", "tomako_desktop_computer", "Screen Recording"} {
+	for _, want := range []string{"\"MacBook-Pro\"", "macOS 15.6", "not on a Tomako server", "本机 → 添加项目文件夹", "tomako_desktop_computer", "app_inspect", "app_set_value", "Screen Recording"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("desktop instructions lack %q:\n%s", want, got)
 		}

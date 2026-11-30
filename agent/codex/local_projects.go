@@ -105,6 +105,33 @@ func parseLocalMachine(opts map[string]any) *localMachine {
 		PermissionFile: strings.TrimSpace(permissions), UserCodexHome: strings.TrimSpace(userCodexHome)}
 }
 
+// Link skills into this local brand only. Preserve existing user entries,
+// including when two desktop sessions initialize concurrently.
+func linkDesktopSkills(codexHome, source string) error {
+	entries, err := os.ReadDir(source)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(codexHome, "skills")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		err = os.Symlink(filepath.Join(source, name), filepath.Join(dir, name))
+		if err != nil && !os.IsExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 // linkUserCodexAssets makes the person's own Codex skills and global AGENTS.md
 // visible in a brand's Codex home. Existing entries are never replaced, so
 // Tomako's own files win; nothing is copied, so edits in ~/.codex apply at once.
@@ -115,24 +142,8 @@ func linkUserCodexAssets(codexHome, userCodexHome string) error {
 	if same, _ := filepath.Abs(codexHome); same == filepath.Clean(userCodexHome) {
 		return nil
 	}
-	if entries, err := os.ReadDir(filepath.Join(userCodexHome, "skills")); err == nil {
-		dir := filepath.Join(codexHome, "skills")
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if strings.HasPrefix(name, ".") {
-				continue
-			}
-			target := filepath.Join(dir, name)
-			if _, err := os.Lstat(target); err == nil {
-				continue
-			}
-			if err := os.Symlink(filepath.Join(userCodexHome, "skills", name), target); err != nil {
-				return err
-			}
-		}
+	if err := linkDesktopSkills(codexHome, filepath.Join(userCodexHome, "skills")); err != nil {
+		return err
 	}
 	agents := filepath.Join(userCodexHome, "AGENTS.md")
 	if info, err := os.Stat(agents); err == nil && !info.IsDir() {
@@ -292,11 +303,17 @@ func localMachineInstructions(machine *localMachine, dirs []string, workingDir, 
 
 	if machine != nil && machine.ComputerControl {
 		b.WriteString("## Operating the computer\n\n")
-		b.WriteString("The tomako_desktop_computer tools let you see and operate this computer: take a screenshot, click, type, press keys, scroll and open apps. ")
-		b.WriteString("Use them when the user asks you to do something in an app or to check what is on screen, or when a task can only be finished in an app's interface. ")
-		b.WriteString("Take a screenshot before acting and another afterwards to confirm the result. ")
+		b.WriteString("The tomako_desktop_computer tools operate this Mac. When the user names a product or says \"my X\", first check whether X is an app on this Mac (app_inspect, or computer_open_app when it is not running) before treating it as a website or asking to connect a browser. ")
+		b.WriteString("For a named application, start with app_inspect when available, even when another app is in front. ")
+		b.WriteString("Use the target application's returned control IDs with app_press or app_set_value, app_key for Return, Escape or shortcuts to that app, and app_menu for menu commands such as save. Before reporting a change as done, check the app's own result or the file: a field showing new text is not the change being made. ")
+		b.WriteString("Global mouse and keyboard input is not offered on this computer. If a step cannot be done with these background tools, tell the user which step instead of switching focus. ")
+		b.WriteString("Files are changed with commands, not through app windows: an edit in a background document window is not saved to disk, and Finder does not rename through its window. Rename, move or edit files in the granted folders with commands, and confirm on disk before reporting it done. ")
+		b.WriteString("When the app ships its own command-line tool for the job (for example inside its bundle), prefer it over operating windows; if it needs a setting turned on in the app, tell the user which setting instead of working around it. ")
+		b.WriteString("Find what the user names inside the target app's own interface. If no item matches exactly, show the closest names you saw there and ask which one they mean (spoken requests often mishear names); do not search the disk, other apps or the web for it. ")
+		b.WriteString("Never read other apps' private data to work around a missing item or control: browser history, cookies, chat or mail stores, keychains. Do not script other apps through System Events or AppleScript. ")
 		b.WriteString("Never type passwords, payment or identity details, and never send, publish, buy or delete anything unless the user asked for exactly that in this conversation. ")
-		b.WriteString("If a tool reports a missing permission, tell the user to allow Tomako under System Settings → Privacy & Security → Screen Recording and Accessibility, then try again.")
+		b.WriteString("Report the permission actually missing: app controls require Accessibility; desktop screenshots require Screen Recording. ")
+		b.WriteString("Missing Screen Recording only rules out screenshots: keep going with the app controls. When Accessibility is missing, stop and tell the user what to fix. Never bring an app forward with open -a, osascript activate, shortcuts or clicks as a workaround.")
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

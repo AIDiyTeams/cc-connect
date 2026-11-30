@@ -498,6 +498,11 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 			if err := writeDesktopAgents(codexHome, sharedSkillsDir, localMachine.UserCodexHome); err != nil {
 				slog.Warn("codex: failed to write the desktop platform rules", "codex_home", codexHome, "error", err)
 			}
+			if binary, err := os.Executable(); err == nil {
+				if err := linkDesktopSkills(codexHome, filepath.Join(filepath.Dir(binary), "..", "skills")); err != nil {
+					slog.Warn("codex: failed to link bundled desktop skills", "error", err)
+				}
+			}
 			if err := linkUserCodexAssets(codexHome, localMachine.UserCodexHome); err != nil {
 				slog.Warn("codex: failed to link the person's Codex skills", "codex_home", codexHome, "error", err)
 			}
