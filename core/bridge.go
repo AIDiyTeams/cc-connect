@@ -498,6 +498,7 @@ var (
 	_ CardNavigable                     = (*BridgePlatform)(nil)
 	_ ReplyContextReconstructor         = (*BridgePlatform)(nil)
 	_ AgentTraceReporter                = (*BridgePlatform)(nil)
+	_ TurnLivenessReporter              = (*BridgePlatform)(nil)
 	_ AgentStructuredResultReporter     = (*BridgePlatform)(nil)
 	_ TurnDispatchStatusReporter        = (*BridgePlatform)(nil)
 	_ TurnFailureReporter               = (*BridgePlatform)(nil)
@@ -595,6 +596,26 @@ func (bp *BridgePlatform) ReportInteractionResponseStatus(
 		payload["code"] = code
 	}
 	return bp.server.sendToAdapter(rc.Platform, payload)
+}
+
+// ReportTurnAlive tells a backend that a chat turn's agent process is alive and
+// still on it. Only adapters that declare the turn_alive capability receive it.
+func (bp *BridgePlatform) ReportTurnAlive(_ context.Context, replyCtx any) error {
+	rc, ok := replyCtx.(*bridgeReplyCtx)
+	if !ok || !strings.HasPrefix(rc.ReplyCtx, "cmsg-") {
+		return nil
+	}
+	a := bp.server.getAdapter(rc.Platform)
+	if a == nil || !a.capabilities["turn_alive"] {
+		return nil
+	}
+	return bp.server.sendToAdapter(rc.Platform, map[string]any{
+		"type":        "turn_alive",
+		"session_key": rc.SessionKey,
+		"reply_ctx":   rc.ReplyCtx,
+		"turn_no":     rc.TurnNo,
+		"occurred_at": time.Now().UTC().Format(time.RFC3339Nano),
+	})
 }
 
 func (bp *BridgePlatform) ReportAgentTrace(ctx context.Context, replyCtx any, event AgentTraceEvent) error {

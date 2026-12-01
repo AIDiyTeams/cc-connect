@@ -23,6 +23,14 @@ type AgentTraceReporter interface {
 	ReportAgentTrace(ctx context.Context, replyCtx any, event AgentTraceEvent) error
 }
 
+// TurnLivenessReporter is an optional channel toward backend adapters. While an
+// interactive turn runs and its agent process is alive, the engine reports the
+// turn every turnAliveInterval, so the backend can tell long work that sends no
+// other event (one long command, a single code-mode call) from a dead run.
+type TurnLivenessReporter interface {
+	ReportTurnAlive(ctx context.Context, replyCtx any) error
+}
+
 type AgentTraceEvent struct {
 	PublicActivity *PublicActivity
 	TraceID        string

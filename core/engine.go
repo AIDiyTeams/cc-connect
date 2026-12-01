@@ -5392,6 +5392,10 @@ var agentErrorHandlers = []agentErrorHandler{
 	{"conversation scratch quota exceeded", MsgScratchQuotaExceeded},
 }
 
+// turnAliveInterval is how often a running turn is reported alive. Portal ends a
+// turn after 15 minutes without progress, so a few reports fit in that window.
+var turnAliveInterval = 4 * time.Minute
+
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, userRequests ...string) {
 	userRequest := ""
 	if len(userRequests) > 0 {
@@ -5537,6 +5541,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 		e.resetKeepingQueuedMessages(sessionKey, state)
 	}
+	// Report the running turn while its agent process is alive (TurnLivenessReporter).
+	var aliveCh <-chan time.Time
+	if _, reports := state.platform.(TurnLivenessReporter); reports {
+		aliveTicker := time.NewTicker(turnAliveInterval)
+		defer aliveTicker.Stop()
+		aliveCh = aliveTicker.C
+	}
 	for {
 		var event Event
 		var ok bool
@@ -5548,6 +5559,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		case <-interruptCh:
 			endInterruptedTurn()
 			return
+		case <-aliveCh:
+			if state.agentSession != nil && state.agentSession.Alive() {
+				if reporter, ok := state.platform.(TurnLivenessReporter); ok {
+					if err := reporter.ReportTurnAlive(e.ctx, replyCtx); err != nil {
+						slog.Debug("turn liveness report failed", "session_key", sessionKey, "error", err)
+					}
+				}
+			}
+			continue
 		case event, ok = <-events:
 			if !ok {
 				goto channelClosed
