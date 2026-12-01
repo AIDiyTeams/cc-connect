@@ -5388,6 +5388,8 @@ type agentErrorHandler struct {
 
 var agentErrorHandlers = []agentErrorHandler{
 	{"Session not found", MsgSessionNotFound},
+	// Agents report a stopped, over-quota scratch directory with this phrase.
+	{"conversation scratch quota exceeded", MsgScratchQuotaExceeded},
 }
 
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, userRequests ...string) {
