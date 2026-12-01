@@ -42,6 +42,16 @@ func webPublicActivity(item map[string]any, status string) *core.PublicActivity 
 	return activity
 }
 
+// contextCompactionToolName names Codex's context compaction in traces.
+const contextCompactionToolName = "ContextCompaction"
+
+// contextCompactionPublicActivity tells the user why the turn pauses: Codex is
+// summarising earlier history so the task can continue within the context window.
+// It comes only from Codex's typed contextCompaction item, automatic or not.
+func contextCompactionPublicActivity(status string) *core.PublicActivity {
+	return &core.PublicActivity{Kind: "context_compaction", Status: status}
+}
+
 // commandPublicActivity reports only the execution type and a declared script or
 // skill category. A URL in command arguments is not evidence of a page read:
 // it may be an image download, an API request, or text being written to a file.

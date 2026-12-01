@@ -2818,7 +2818,7 @@ func (s *appServerSession) handleItemStarted(item map[string]any) {
 	}
 
 	switch itemType {
-	case "agentMessage", "reasoning", "userMessage", "plan", "hookPrompt", "contextCompaction":
+	case "agentMessage", "reasoning", "userMessage", "plan", "hookPrompt":
 		return
 	}
 
@@ -2826,6 +2826,10 @@ func (s *appServerSession) handleItemStarted(item map[string]any) {
 	s.tagRecentCommentaryAsStep()
 
 	switch itemType {
+	case "contextCompaction":
+		s.emit(core.Event{Type: core.EventToolUse, TraceID: itemID, ToolName: contextCompactionToolName,
+			PublicActivity: contextCompactionPublicActivity("running")})
+
 	case "commandExecution":
 		command, _ := item["command"].(string)
 		s.emit(core.Event{Type: core.EventToolUse, TraceID: itemID, ToolName: "Bash", ToolInput: command,
@@ -2944,6 +2948,10 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 			s.pendingMsgs = append(s.pendingMsgs, prose)
 		}
 		s.stateMu.Unlock()
+
+	case "contextCompaction":
+		s.emit(core.Event{Type: core.EventToolResult, TraceID: itemID, ToolName: contextCompactionToolName,
+			PublicActivity: contextCompactionPublicActivity("returned")})
 
 	case "commandExecution":
 		command, _ := item["command"].(string)
