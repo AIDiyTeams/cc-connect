@@ -6365,24 +6365,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				continue
 			}
 			cp.Finalize(ProgressCardStateCompleted)
-			// Use state.agentSession.CurrentSessionID() instead of event.SessionID.
-			// event.SessionID may be empty in some cases, causing the agent_session_id
-			// to not be persisted to disk, breaking session resume on next startup.
-			if state != nil && state.agentSession != nil {
-				if currentID := state.agentSession.CurrentSessionID(); currentID != "" {
-					wasEmpty := session.GetAgentSessionID() == ""
-					if session.GetAgentSessionID() != currentID {
-						session.SetAgentSessionID(currentID, e.agent.Name())
-						if wasEmpty {
-							pendingName := session.GetName()
-							if pendingName != "" && pendingName != "session" && pendingName != "default" {
-								sessions.SetSessionName(currentID, pendingName)
-							}
-						}
-					}
-					sessions.Save()
-				}
-			}
+			e.keepAgentSessionID(state, session, sessions)
 
 			// Mark clean exit so unsolicited reader preserves buffered events.
 			state.mu.Lock()
@@ -6915,6 +6898,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return
 
 		case EventError:
+			// A failed turn keeps its thread, as turns after the first already do:
+			// continuing after an error must resume the same conversation context.
+			e.keepAgentSessionID(state, session, sessions)
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
 			state.mu.Lock()
@@ -7019,6 +7005,30 @@ channelClosed:
 			}
 		}
 	}
+}
+
+// keepAgentSessionID records the live agent's thread ID on the Session so the
+// next message resumes the same thread. It uses state.agentSession's current ID
+// rather than an event's SessionID, which may be empty in some cases.
+func (e *Engine) keepAgentSessionID(state *interactiveState, session *Session, sessions *SessionManager) {
+	if state == nil || state.agentSession == nil || session == nil || sessions == nil {
+		return
+	}
+	currentID := state.agentSession.CurrentSessionID()
+	if currentID == "" {
+		return
+	}
+	wasEmpty := session.GetAgentSessionID() == ""
+	if session.GetAgentSessionID() != currentID {
+		session.SetAgentSessionID(currentID, e.agent.Name())
+		if wasEmpty {
+			pendingName := session.GetName()
+			if pendingName != "" && pendingName != "session" && pendingName != "default" {
+				sessions.SetSessionName(currentID, pendingName)
+			}
+		}
+	}
+	sessions.Save()
 }
 
 func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen int) []ToolStep {

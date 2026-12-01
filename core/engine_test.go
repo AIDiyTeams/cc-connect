@@ -15854,3 +15854,26 @@ func TestMaybeAutoResetSessionOnIdle_HumanChannelKeepsCourtesyReply(t *testing.T
 		t.Fatalf("last reply = %#v, want the auto-reset notice", sent)
 	}
 }
+
+// Regression for csess-dd05171163044f7b (2026-12-01): the first turn of a
+// conversation failed, the thread ID was never recorded, and "continue" started
+// a new thread without the work done so far.
+func TestProcessInteractiveEvents_FailedFirstTurnKeepsItsThread(t *testing.T) {
+	p := &stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "test:user1"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("thread-1")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-1"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventError, Error: fmt.Errorf("model call refused")}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil)
+
+	if got := session.GetAgentSessionID(); got != "thread-1" {
+		t.Fatalf("agent session after a failed first turn = %q, want thread-1 so the next message resumes it", got)
+	}
+	if reused := e.reusableInteractiveState(sessionKey, session, SessionRuntime{}); reused != state {
+		t.Fatal("the next message must reuse the failed turn's live thread instead of recycling it")
+	}
+}
