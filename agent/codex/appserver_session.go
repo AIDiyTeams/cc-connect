@@ -183,6 +183,9 @@ type appServerSession struct {
 	pending   map[int64]chan rpcResponseEnvelope
 	threadMu  sync.Mutex
 	resumeID  string
+	// reloadThread marks resumeID as this process's own loaded thread, which
+	// must be released before thread/resume can rebuild it with new settings.
+	reloadThread bool
 
 	approvalsMu      sync.Mutex
 	pendingApprovals map[string]chan core.PermissionResult
@@ -607,10 +610,20 @@ func (s *appServerSession) ensureThreadForSend() error {
 	if s.CurrentSessionID() != "" {
 		return nil
 	}
+	if s.reloadThread && s.resumeID != "" {
+		// The app-server ignores new settings for a loaded thread that still has
+		// a subscriber; once released, thread/resume reloads it from its history.
+		if err := s.request("thread/unsubscribe", map[string]any{"threadId": s.resumeID}, nil); err != nil {
+			slog.Warn("codex app-server: release thread before reload failed", "thread_id", s.resumeID, "error", err)
+		}
+	}
+	// A failed resume keeps resumeID, so the next message retries the same
+	// thread rather than silently starting an empty one.
 	if err := s.ensureThread(s.resumeID); err != nil {
 		return fmt.Errorf("codex app-server initialize thread: %w", err)
 	}
 	s.resumeID = ""
+	s.reloadThread = false
 	if err := s.refreshUsage(context.Background()); err != nil {
 		slog.Debug("codex app-server: initial rate limit fetch failed", "error", err)
 	}
@@ -1024,9 +1037,21 @@ func (s *appServerSession) SetSessionRuntime(runtime core.SessionRuntime) error 
 	}
 	s.archiveMu.Unlock()
 	s.threadMu.Lock()
-	if s.CurrentSessionID() != "" && (s.threadBrandTools != wantsBrandTools || s.threadArchiveTools != wantsArchiveTools || s.threadVoiceTools || s.isUserVoiceJudgmentRuntime() || searchChanged || profileChanged || reasoningCapabilityChanged) {
-		s.threadID.Store("")
-		s.resumeID = ""
+	if current := s.CurrentSessionID(); current != "" {
+		switch {
+		case s.threadBrandTools != wantsBrandTools || s.threadArchiveTools != wantsArchiveTools || s.threadVoiceTools || s.isUserVoiceJudgmentRuntime() || searchChanged || profileChanged:
+			s.threadID.Store("")
+			s.resumeID = ""
+			s.reloadThread = false
+		case reasoningCapabilityChanged:
+			// Switching between models with and without the reasoning capability
+			// (e.g. GPT and Claude) changes a thread-level setting. Rebuild the
+			// same thread with it instead of starting an empty one: a new thread
+			// made the Agent forget the conversation after a model switch.
+			s.threadID.Store("")
+			s.resumeID = current
+			s.reloadThread = true
+		}
 	}
 	s.threadMu.Unlock()
 	return nil
