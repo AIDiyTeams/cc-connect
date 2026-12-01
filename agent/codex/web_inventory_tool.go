@@ -58,9 +58,11 @@ func webInventoryDynamicTool() map[string]any {
 			"Use a sourceFile JSON URL list to avoid copying URL arrays, or receipt plus its SHA-256 to page existing compact rows without network requests. " +
 			"Follow page.nextOffset for more saved rows and source.nextOffset for more source URLs. Output is bounded to 24000 bytes. " +
 			"Use tomako_read_web_page for pages requiring deeper evidence. The receipt retains full results; screening decisions belong to the Agent.",
+		// Anthropic's native Messages API rejects oneOf/anyOf/allOf at the top of a tool
+		// input_schema, so the one-source rule is stated here and enforced by webInventoryInput.
 		"inputSchema": map[string]any{
 			"type": "object", "additionalProperties": false,
-			"oneOf": []map[string]any{{"required": []string{"urls"}}, {"required": []string{"sourceFile"}}, {"required": []string{"receipt"}}, {"required": []string{"discover"}}},
+			"description": "Supply exactly one of urls, sourceFile, receipt or discover.",
 			"properties": map[string]any{
 				"urls": map[string]any{"type": "array", "minItems": 1, "maxItems": 50,
 					"items":       map[string]any{"type": "string", "format": "uri", "maxLength": 2048, "description": "Public URL, at most 2048 bytes."},
@@ -289,7 +291,7 @@ func (s *appServerSession) readWebInventory(arguments map[string]any) (string, e
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 35*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "node", script)
+	cmd := exec.CommandContext(ctx, toolNode(), script)
 	prepareCmdForKill(cmd)
 	cmd.Cancel = func() error { return forceKillCmd(cmd) }
 	cmd.WaitDelay = time.Second

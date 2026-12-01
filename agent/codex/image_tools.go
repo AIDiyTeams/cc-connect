@@ -17,15 +17,7 @@ import (
 )
 
 func (s *appServerSession) imageToolScript() string {
-	for _, entry := range core.MergeEnv(os.Environ(), s.extraEnv) {
-		if root, ok := strings.CutPrefix(entry, "SKILLS_OL_DIR="); ok && root != "" {
-			path := filepath.Join(root, "tomako-image-tool.mjs")
-			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
-				return path
-			}
-		}
-	}
-	return ""
+	return s.toolScript("tomako-image-tool.mjs")
 }
 
 func imageRuntimeAuthorized(runtime core.SessionRuntime) bool {
@@ -150,7 +142,7 @@ func (s *appServerSession) prepareImageTool(tool string, arguments map[string]an
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
-	cmd := exec.CommandContext(ctx, "node", script)
+	cmd := exec.CommandContext(ctx, toolNode(), script)
 	cmd.Dir = s.workDir
 	cmd.Env = core.MergeEnv(os.Environ(), append(append([]string(nil), s.extraEnv...), "TOMAKO_TASK_ENV_FILE="+path))
 	if selectedModel != "" {

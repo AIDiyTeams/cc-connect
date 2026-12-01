@@ -1,0 +1,319 @@
+package codex
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Local project folders are directories on a user's own machine that the user
+// granted to Tomako from the desktop app. The brand workspace keeps holding
+// Tomako's private state (AGENTS.md, skills, .codex, outputs); granted folders
+// are added as extra writable roots so the Agent can read, change, build and
+// run the user's own code without Tomako files being written into it.
+
+// desktopMCPServerPrefix names the MCP servers the desktop app declares in its
+// Codex home; only these are inherited into brand workspaces (and stripped
+// from a workspace's own trust section so a sync never duplicates them).
+const desktopMCPServerPrefix = "tomako_desktop_"
+
+// parseLocalProjectDirs accepts the TOML list from
+// [projects.agent.options] local_project_dirs and keeps only existing absolute
+// directories, resolved to their real path so sandbox rules match.
+func parseLocalProjectDirs(raw any) ([]string, error) {
+	var items []string
+	switch v := raw.(type) {
+	case nil:
+		return nil, nil
+	case []string:
+		items = v
+	case []any:
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("codex: local_project_dirs must be a list of paths")
+			}
+			items = append(items, s)
+		}
+	default:
+		return nil, fmt.Errorf("codex: local_project_dirs must be a list of paths")
+	}
+	seen := make(map[string]bool, len(items))
+	dirs := make([]string, 0, len(items))
+	for _, item := range items {
+		dir := strings.TrimSpace(item)
+		if dir == "" {
+			continue
+		}
+		if !filepath.IsAbs(dir) {
+			return nil, fmt.Errorf("codex: local project folder %q must be an absolute path", dir)
+		}
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return nil, fmt.Errorf("codex: local project folder %q: %w", dir, err)
+		}
+		info, err := os.Stat(resolved)
+		if err != nil {
+			return nil, fmt.Errorf("codex: local project folder %q: %w", dir, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("codex: local project folder %q is not a directory", dir)
+		}
+		if resolved == "/" || resolved == filepath.Dir(resolved) {
+			return nil, fmt.Errorf("codex: refusing to grant the filesystem root")
+		}
+		if seen[resolved] {
+			continue
+		}
+		seen[resolved] = true
+		dirs = append(dirs, resolved)
+	}
+	return dirs, nil
+}
+
+// localMachine describes the user's computer when cc-connect runs inside the
+// Tomako desktop app. The app writes these options; a cloud host never does.
+type localMachine struct {
+	Name            string // the computer's name, e.g. "MacBook-Pro"
+	System          string // e.g. "macOS 15.6"
+	ComputerControl bool   // the tomako_desktop_computer MCP server is declared
+	// PermissionFile is where the desktop app keeps the person's permission
+	// mode; it is read on every turn, so only someone at this computer sets it.
+	PermissionFile string
+	// UserCodexHome is the person's own Codex home (~/.codex); their skills and
+	// global AGENTS.md are linked into each brand's Codex home, as their Codex
+	// would load them.
+	UserCodexHome string
+}
+
+// parseLocalMachine reads local_machine_name, local_machine_system and
+// local_computer_control from [projects.agent.options]. Without a name this is
+// not a desktop machine and it returns nil.
+func parseLocalMachine(opts map[string]any) *localMachine {
+	name, _ := opts["local_machine_name"].(string)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil
+	}
+	system, _ := opts["local_machine_system"].(string)
+	control, _ := opts["local_computer_control"].(bool)
+	permissions, _ := opts["local_permission_file"].(string)
+	userCodexHome, _ := opts["local_user_codex_home"].(string)
+	return &localMachine{Name: name, System: strings.TrimSpace(system), ComputerControl: control,
+		PermissionFile: strings.TrimSpace(permissions), UserCodexHome: strings.TrimSpace(userCodexHome)}
+}
+
+// Link skills into this local brand only. Preserve existing user entries,
+// including when two desktop sessions initialize concurrently.
+func linkDesktopSkills(codexHome, source string) error {
+	entries, err := os.ReadDir(source)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(codexHome, "skills")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		err = os.Symlink(filepath.Join(source, name), filepath.Join(dir, name))
+		if err != nil && !os.IsExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// linkUserCodexAssets makes the person's own Codex skills and global AGENTS.md
+// visible in a brand's Codex home. Existing entries are never replaced, so
+// Tomako's own files win; nothing is copied, so edits in ~/.codex apply at once.
+func linkUserCodexAssets(codexHome, userCodexHome string) error {
+	if codexHome == "" || userCodexHome == "" || !filepath.IsAbs(userCodexHome) {
+		return nil
+	}
+	if same, _ := filepath.Abs(codexHome); same == filepath.Clean(userCodexHome) {
+		return nil
+	}
+	if err := linkDesktopSkills(codexHome, filepath.Join(userCodexHome, "skills")); err != nil {
+		return err
+	}
+	agents := filepath.Join(userCodexHome, "AGENTS.md")
+	if info, err := os.Stat(agents); err == nil && !info.IsDir() {
+		target := filepath.Join(codexHome, "AGENTS.md")
+		if _, err := os.Lstat(target); os.IsNotExist(err) {
+			if err := os.Symlink(agents, target); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Permission modes of a desktop conversation, the same three as Codex.
+const (
+	permissionReadOnly   = "read-only"   // reads freely; every change or command outside asks
+	permissionWorkspace  = "workspace"   // edits in the working folder run; network and outside ask
+	permissionFullAccess = "full-access" // no sandbox, never asks
+)
+
+// permissionMode reads the person's current mode; anything unreadable is the
+// default, never a wider mode.
+func (m *localMachine) permissionMode() string {
+	if m == nil || m.PermissionFile == "" {
+		return permissionWorkspace
+	}
+	data, err := os.ReadFile(m.PermissionFile)
+	if err != nil {
+		return permissionWorkspace
+	}
+	var state struct {
+		PermissionMode string `json:"permissionMode"`
+	}
+	if json.Unmarshal(data, &state) != nil {
+		return permissionWorkspace
+	}
+	switch state.PermissionMode {
+	case permissionReadOnly, permissionFullAccess:
+		return state.PermissionMode
+	default:
+		return permissionWorkspace
+	}
+}
+
+// localTurnPolicy returns Codex's approval policy and sandbox policy for a
+// desktop turn under the person's current mode.
+func localTurnPolicy(mode string, writableRoots []string) (string, map[string]any) {
+	switch mode {
+	case permissionReadOnly:
+		return "on-request", map[string]any{"type": "readOnly", "networkAccess": false}
+	case permissionFullAccess:
+		return "never", map[string]any{"type": "dangerFullAccess"}
+	default:
+		roots := append([]string{}, writableRoots...)
+		return "on-request", map[string]any{"type": "workspaceWrite", "writableRoots": roots, "networkAccess": false}
+	}
+}
+
+// resolveWorkingDir returns the directory a turn runs in. On a desktop machine
+// a conversation may name a folder; it must lie inside a folder the user
+// granted on this computer, whatever the cloud sent. Elsewhere, and without a
+// folder, the turn runs in the brand workspace (fallback).
+func resolveWorkingDir(machine *localMachine, granted []string, requested, fallback string) (string, error) {
+	requested = strings.TrimSpace(requested)
+	if requested == "" || machine == nil {
+		return fallback, nil
+	}
+	if !filepath.IsAbs(requested) {
+		return "", fmt.Errorf("codex: the conversation's folder %q is not an absolute path", requested)
+	}
+	resolved, err := filepath.EvalSymlinks(requested)
+	if err != nil {
+		return "", fmt.Errorf("codex: the conversation's folder %q is not on this computer", requested)
+	}
+	for _, dir := range granted {
+		if resolved == dir || strings.HasPrefix(resolved, dir+string(filepath.Separator)) {
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("codex: the folder %q is not granted to Tomako on this computer", requested)
+}
+
+// turnWorkingDir resolves this session's folder for the current turn.
+func (s *appServerSession) turnWorkingDir() (string, error) {
+	s.runtimeMu.RLock()
+	requested := s.runtime.WorkingDir
+	s.runtimeMu.RUnlock()
+	return resolveWorkingDir(s.localMachine, s.localProjectDirs, requested, s.workDir)
+}
+
+// turnCwd is turnWorkingDir for request parameters; an ungranted folder was
+// already refused before the turn started, so it falls back to the workspace.
+func (s *appServerSession) turnCwd() string {
+	if dir, err := s.turnWorkingDir(); err == nil {
+		return dir
+	}
+	return s.workDir
+}
+
+// localMachineInstructions tells the Agent it runs on the user's own computer,
+// which folders it may change and how to operate the computer. workingDir is
+// the conversation's chosen folder ("" when it works in Tomako's workspace)
+// and stateDir is Tomako's own workspace. It is prepended to the
+// application's developer instructions on every turn.
+func localMachineInstructions(machine *localMachine, dirs []string, workingDir, stateDir string) string {
+	if machine == nil && len(dirs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("# This conversation runs on the user's own computer\n\n")
+	if machine != nil {
+		b.WriteString("You are running inside the Tomako desktop app on the user's computer \"")
+		b.WriteString(machine.Name)
+		b.WriteString("\"")
+		if machine.System != "" {
+			b.WriteString(" (")
+			b.WriteString(machine.System)
+			b.WriteString(")")
+		}
+		b.WriteString(". Commands you run, files you read and anything you see on screen are on this computer, not on a Tomako server. ")
+		b.WriteString("If the user asks where you run, say so plainly and name the computer.\n\n")
+	} else {
+		b.WriteString("This conversation runs on the user's own computer.\n\n")
+	}
+
+	if workingDir != "" {
+		b.WriteString("## Working folder\n\n")
+		b.WriteString("The user opened this conversation in the folder ")
+		b.WriteString(workingDir)
+		b.WriteString(". It is your current directory: read, search and change the files there as you would in Codex or Claude Code, run the project's own commands from it, and refer to files by their path in it. ")
+		if stateDir != "" {
+			b.WriteString("Put Tomako's own outputs and notes under ")
+			b.WriteString(filepath.Join(stateDir, "outputs"))
+			b.WriteString(", not in this folder.")
+		}
+		b.WriteString("\n\n")
+	}
+
+	b.WriteString("## Project folders\n\n")
+	if len(dirs) == 0 {
+		b.WriteString("The user has not granted any project folder yet. When a request needs their code or files, ")
+		b.WriteString("ask them to start a conversation in that folder with the folder button below the message box, ")
+		b.WriteString("or to grant it from the menu bar: 本机 → 添加项目文件夹…, then continue once they have. ")
+		b.WriteString("Do not go looking through the rest of their disk instead.\n\n")
+	} else {
+		b.WriteString("The user granted you these project folders:\n\n")
+		for _, dir := range dirs {
+			b.WriteString("- ")
+			b.WriteString(dir)
+			b.WriteString("\n")
+		}
+		b.WriteString("\nWhen the user's request concerns their product's code, site or deployment, work directly in these folders: read the code, make the change, run the project's own build and tests, and show the result. ")
+		b.WriteString("Use the project's own tooling and conventions. Commands that need the network or reach outside these folders (installing packages, git push, deploying) ask the user for approval; ")
+		b.WriteString("explain in one sentence what the command will do before asking. Never delete the user's files or rewrite git history unless the user asked for exactly that. ")
+		b.WriteString("Keep Tomako's own files (outputs, notes) out of the user's folders.\n\n")
+	}
+
+	if machine != nil && machine.ComputerControl {
+		b.WriteString("## Operating the computer\n\n")
+		b.WriteString("The tomako_desktop_computer tools operate this Mac. When the user names a product or says \"my X\", first check whether X is an app on this Mac (app_inspect, or computer_open_app when it is not running) before treating it as a website or asking to connect a browser. ")
+		b.WriteString("For a named application, start with app_inspect when available, even when another app is in front. ")
+		b.WriteString("Use the target application's returned control IDs with app_press or app_set_value, app_key for Return, Escape or shortcuts to that app, and app_menu for menu commands such as save. Before reporting a change as done, check the app's own result or the file: a field showing new text is not the change being made. ")
+		b.WriteString("Global mouse and keyboard input is not offered on this computer. If a step cannot be done with these background tools, tell the user which step instead of switching focus. ")
+		b.WriteString("Files are changed with commands, not through app windows: an edit in a background document window is not saved to disk, and Finder does not rename through its window. Rename, move or edit files in the granted folders with commands, and confirm on disk before reporting it done. ")
+		b.WriteString("When the app ships its own command-line tool for the job (for example inside its bundle), prefer it over operating windows; if it needs a setting turned on in the app, tell the user which setting instead of working around it. ")
+		b.WriteString("Find what the user names inside the target app's own interface. If no item matches exactly, show the closest names you saw there and ask which one they mean (spoken requests often mishear names); do not search the disk, other apps or the web for it. ")
+		b.WriteString("Never read other apps' private data to work around a missing item or control: browser history, cookies, chat or mail stores, keychains. Do not script other apps through System Events or AppleScript. ")
+		b.WriteString("Never type passwords, payment or identity details, and never send, publish, buy or delete anything unless the user asked for exactly that in this conversation. ")
+		b.WriteString("Report the permission actually missing: app controls require Accessibility; desktop screenshots require Screen Recording. ")
+		b.WriteString("Missing Screen Recording only rules out screenshots: keep going with the app controls. When Accessibility is missing, stop and tell the user what to fix. Never bring an app forward with open -a, osascript activate, shortcuts or clicks as a workaround.")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}

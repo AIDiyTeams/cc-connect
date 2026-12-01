@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -50,6 +51,7 @@ type ManagementServer struct {
 	timerScheduler     *TimerScheduler
 	heartbeatScheduler *HeartbeatScheduler
 	bridgeServer       *BridgeServer
+	modelRelay         *url.URL // see management_model_relay.go
 
 	setupFeishuSave      func(req FeishuSetupSaveRequest) error
 	setupWeixinSave      func(req WeixinSetupSaveRequest) error
@@ -255,6 +257,8 @@ func (m *ManagementServer) buildHandler(mux *http.ServeMux) http.Handler {
 
 	// Bridge
 	mux.HandleFunc(prefix+"/bridge/adapters", m.wrap(m.handleBridgeAdapters))
+	mux.HandleFunc(modelRelayPrefix+"/", m.wrap(m.handleModelRelay))
+	mux.HandleFunc(webSearchRelayPath, m.wrap(m.handleWebSearchRelay))
 
 	// Static file serving for cc-connect-web (SPA)
 	return m.withStaticFallback(mux)

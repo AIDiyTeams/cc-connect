@@ -146,7 +146,7 @@ func register(t *testing.T, conn *websocket.Conn, platform string, caps []string
 		t.Fatalf("register failed: %v", ack["error"])
 	}
 	capsOut, _ := ack["runtime_capabilities"].([]any)
-	for _, required := range []string{"output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1", "turn_steer_v1", "interaction_text_v1"} {
+	for _, required := range []string{"output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1", "turn_steer_v1", "interaction_text_v1", "authority_rotation_v1"} {
 		found := false
 		for _, capability := range capsOut {
 			if capability == required {
@@ -631,6 +631,62 @@ func TestBridge_CodexQuestionInteractionRoundTrip(t *testing.T) {
 		t.Fatal("respond_interaction did not reach the Codex session")
 	}
 
+	close(sess.unblock)
+	sess.events <- Event{Type: EventResult, Content: "done", Done: true}
+}
+
+// A desktop Codex asks before running a command outside its sandbox; the
+// person sees the exact command, and "allow for this conversation" approves
+// the requests that follow, as in Codex.
+func TestBridge_CodexApprovalShowsCommandAndAllowsForConversation(t *testing.T) {
+	bs, wsURL := startTestBridge(t, "")
+	bp := bs.NewPlatform("test-proj")
+	sess := newBridgeInteractionAgentSession("codex-approval")
+	e := NewEngine("test-proj", &controllableAgent{nextSession: sess}, []Platform{bp}, "", LangEnglish)
+	bs.RegisterEngine("test-proj", e, bp)
+
+	conn := dialWS(t, wsURL, nil)
+	register(t, conn, "bridge", []string{"text", "interactions"})
+	mustWriteJSON(t, conn, map[string]any{
+		"type": "message", "msg_id": "m-approval-1", "session_key": "bridge:room-1:user-1",
+		"user_id": "user-1", "content": "Push my changes", "reply_ctx": "llm-approval-1",
+	})
+	select {
+	case <-sess.sendStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("agent prompt did not start")
+	}
+
+	sess.events <- Event{Type: EventPermissionRequest, RequestID: `"approve-1"`, ToolName: "Bash",
+		ToolInput: "git push origin main\n(in /Users/a/site)", ToolInputRaw: map[string]any{"command": "git push origin main"}}
+	request := readMsg(t, conn)
+	if request["type"] != "interaction_requested" || request["kind"] != "approval" {
+		t.Fatalf("request = %#v", request)
+	}
+	if request["tool_name"] != "Bash" || request["input_preview"] != "git push origin main\n(in /Users/a/site)" {
+		t.Fatalf("the person must see the command: %#v", request)
+	}
+	options, _ := request["options"].([]any)
+	if len(options) != 3 {
+		t.Fatalf("options = %#v", request["options"])
+	}
+	mustWriteJSON(t, conn, map[string]any{
+		"type": "respond_interaction", "session_key": "bridge:room-1:user-1", "reply_ctx": "llm-approval-1",
+		"interaction_id": request["interaction_id"], "decision": "allow_all",
+	})
+	for _, want := range []string{`"approve-1"`, `"approve-2"`} {
+		if want == `"approve-2"` {
+			sess.events <- Event{Type: EventPermissionRequest, RequestID: want, ToolName: "Bash", ToolInput: "npm install"}
+		}
+		select {
+		case response := <-sess.responses:
+			if response.requestID != want || response.result.Behavior != "allow" {
+				t.Fatalf("response = %+v, want %s allowed", response, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s was not answered", want)
+		}
+	}
 	close(sess.unblock)
 	sess.events <- Event{Type: EventResult, Content: "done", Done: true}
 }
@@ -1938,5 +1994,46 @@ func TestBridge_ReportUsageReceiptOnlyToAdaptersThatRecordIt(t *testing.T) {
 	var unexpected map[string]any
 	if err := legacy.ReadJSON(&unexpected); err == nil {
 		t.Fatalf("a legacy adapter received a receipt: %v", unexpected)
+	}
+}
+
+type rotatingAgentSession struct {
+	*bridgeInteractionAgentSession
+	rotated chan SessionRuntime
+}
+
+func (s *rotatingAgentSession) RotateCapabilityTokens(runtime SessionRuntime) error {
+	s.rotated <- runtime
+	return nil
+}
+
+func TestBridge_RotateAuthorityReachesTheRunningTurnOfThatReply(t *testing.T) {
+	bs, wsURL := startTestBridge(t, "")
+	platform := bs.NewPlatform("rotate-proj")
+	session := &rotatingAgentSession{
+		bridgeInteractionAgentSession: newBridgeInteractionAgentSession("rotate-session"),
+		rotated:                       make(chan SessionRuntime, 2),
+	}
+	engine := NewEngine("rotate-proj", &controllableAgent{nextSession: session}, []Platform{platform}, "", LangEnglish)
+	bs.RegisterEngine("rotate-proj", engine, platform)
+	sessionKey := "bridge:room-run:user-1"
+	engine.interactiveMu.Lock()
+	engine.interactiveStates[sessionKey] = &interactiveState{agentSession: session,
+		replyCtx: &bridgeReplyCtx{SessionKey: sessionKey, ReplyCtx: "cmsg-run-1"}}
+	engine.interactiveMu.Unlock()
+
+	conn := dialWS(t, wsURL, nil)
+	register(t, conn, "bridge", []string{"text", "interactions"})
+	for _, replyCtx := range []string{"cmsg-other", "cmsg-run-1"} {
+		mustWriteJSON(t, conn, map[string]any{"type": "rotate_authority", "session_key": sessionKey, "reply_ctx": replyCtx,
+			"runtime": map[string]any{"task_id": replyCtx, "workspace_id": "w", "brand_id": "b", "machine_capability_token": "fresh-" + replyCtx}})
+	}
+	select {
+	case runtime := <-session.rotated:
+		if runtime.TaskID != "cmsg-run-1" || runtime.MachineCapabilityToken != "fresh-cmsg-run-1" {
+			t.Fatalf("rotated runtime = %#v (another reply's credentials must not reach this turn)", runtime)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("rotation did not reach the running turn")
 	}
 }

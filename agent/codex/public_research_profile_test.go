@@ -54,7 +54,7 @@ done
 			startup := cmoRuntime()
 			startup.ToolProfile = tc.nextProfile
 			startup.DeveloperInstructions = "Current Portal conversation and product context"
-			s, err := newAppServerSession(context.Background(), "", workDir, "test-model", "low", "", "", "thread-previous", "", "", nil, "", startup)
+			s, err := newAppServerSession(context.Background(), nil, "", workDir, "test-model", "low", "", "", "thread-previous", "", "", nil, "", startup)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -260,6 +260,10 @@ type SessionRuntime struct {
 	// ExecutionProfile "unattended" marks work Portal runs on a schedule with
 	// nobody watching (a standing task's run): no tool may wait on a person.
 	ExecutionProfile string `json:"execution_profile,omitempty"`
+	// WorkingDir is the folder on the user's computer a desktop conversation
+	// works in. Only an agent running on that computer honours it, and only
+	// inside folders granted there.
+	WorkingDir string `json:"working_dir,omitempty"`
 	// ToolProfile is a trusted control-plane capability selection, never inferred
 	// from user text. Public research exposes search/reading without workbench actions.
 	ToolProfile      string `json:"tool_profile,omitempty"`
@@ -269,6 +273,11 @@ type SessionRuntime struct {
 	// AIsa capability. Regular searches keep the research route. Trusted
 	// control-plane metadata only; ignored outside public research.
 	ResearchSearchSupplement bool `json:"research_search_supplement,omitempty"`
+	// ResearchExternalData adds the read-only tomako_external_data tool to a
+	// public-research turn (first visit or ordinary): Portal's ExternalData
+	// discover/describe/execute/read through this turn's machine capability.
+	// Trusted control-plane metadata only; ignored outside public research.
+	ResearchExternalData bool `json:"research_external_data,omitempty"`
 }
 
 const ToolProfilePublicResearch = "public_research"

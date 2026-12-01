@@ -1,9 +1,11 @@
 package codex
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -228,5 +230,56 @@ func TestAppServerSession_FinalProvenanceSurvivesDeltaAndCompletionTail(t *testi
 		if e.Type == core.EventText && e.ResponseSource != "" {
 			t.Fatal("phase-less text was certified")
 		}
+	}
+}
+
+// Regression: a sub-agent started with spawn_agent reported its own
+// turn/started on the same connection; it replaced the parent's turn, so the
+// parent's completion was ignored and the conversation never finished.
+func TestAppServerSession_SubAgentThreadCannotTakeOverTheTurn(t *testing.T) {
+	s := terminalTestSession()
+	s.handleNotification("turn/started", json.RawMessage(`{"threadId":"child-thread","turn":{"id":"child-turn"}}`))
+	s.handleNotification("item/agentMessage/delta", json.RawMessage(`{"threadId":"child-thread","itemId":"child-msg","delta":"sub-agent text"}`))
+	s.handleNotification("turn/completed", json.RawMessage(`{"threadId":"child-thread","turn":{"id":"child-turn","status":"completed"}}`))
+	if len(s.events) != 0 || s.currentTurn != "turn-1" {
+		t.Fatalf("a sub-agent changed the parent turn: current=%q events=%d", s.currentTurn, len(s.events))
+	}
+	s.handleItemCompleted(map[string]any{"type": "agentMessage", "id": "msg-1", "text": "Parent answer"})
+	s.handleNotification("turn/completed", json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`))
+	if event := <-s.events; event.Type != core.EventText || event.Content != "Parent answer" {
+		t.Fatalf("text event = %#v", event)
+	}
+	if event := <-s.events; event.Type != core.EventResult || !event.Done {
+		t.Fatalf("result event = %#v", event)
+	}
+}
+
+// Codex asks before an MCP tool call with an empty-form elicitation; it used to
+// get "method not found", which Codex reads as the user declining.
+func TestAppServerSession_McpToolApprovalReachesThePerson(t *testing.T) {
+	s := terminalTestSession()
+	s.ctx = context.Background()
+	s.pendingApprovals = map[string]chan core.PermissionResult{}
+	stdin := &lockedWriteCloser{}
+	s.stdin = stdin
+	s.handleServerRequest(map[string]json.RawMessage{
+		"id":     json.RawMessage(`7`),
+		"method": json.RawMessage(`"mcpServer/elicitation/request"`),
+		"params": json.RawMessage(`{"threadId":"thread-1","serverName":"tomako_desktop_user_aisa","mode":"form","message":"Allow aisa to run batch_use?","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"batch_use","tool_params":{"repo":"openai/codex"}}}`),
+	})
+	event := <-s.events
+	if event.Type != core.EventPermissionRequest || event.ToolName != "MCP · aisa · batch_use" ||
+		!strings.Contains(event.ToolInput, "Allow aisa to run batch_use?") || !strings.Contains(event.ToolInput, "openai/codex") {
+		t.Fatalf("event = %#v", event)
+	}
+	if err := s.RespondPermission(event.RequestID, core.PermissionResult{Behavior: "allow"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(stdin.String(), `"action":"accept"`) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(stdin.String(), `"id":7`) || !strings.Contains(stdin.String(), `"action":"accept"`) {
+		t.Fatalf("reply = %s", stdin.String())
 	}
 }

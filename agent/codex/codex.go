@@ -42,9 +42,11 @@ type Agent struct {
 	cliBin               string   // CLI binary name, default "codex"
 	cliExtraArgs         []string // extra args parsed from cli_path after the binary
 	sessionWorkspaceBase string
-	memoryExtension      string // Codex memories extension name; default "tomako"
-	memoryFactTitle      string // default title for written fact files
-	memoryInstructions   string // optional instructions.md body; empty → minimal generic text
+	memoryExtension      string   // Codex memories extension name; default "tomako"
+	memoryFactTitle      string   // default title for written fact files
+	memoryInstructions   string   // optional instructions.md body; empty → minimal generic text
+	localProjectDirs     []string // folders on the user's machine the Agent may change; see local_projects.go
+	localMachine         *localMachine
 	providers            []core.ProviderConfig
 	activeIdx            int      // -1 = no provider set
 	configEnv            []string // env vars from [projects.agent.options.env] — persists across SetSessionEnv calls
@@ -70,6 +72,10 @@ func New(opts map[string]any) (core.Agent, error) {
 	memoryInstructions, _ := opts["memory_instructions"].(string)
 	mode = normalizeMode(mode)
 	backend = normalizeBackend(backend)
+	localProjectDirs, err := parseLocalProjectDirs(opts["local_project_dirs"])
+	if err != nil {
+		return nil, err
+	}
 	appServerURL = normalizeAppServerURL(appServerURL)
 	permissionsProfile = strings.TrimSpace(permissionsProfile)
 	if permissionsProfile != "" && backend != "app_server" {
@@ -131,6 +137,8 @@ func New(opts map[string]any) (core.Agent, error) {
 		memoryExtension:      strings.TrimSpace(memoryExtension),
 		memoryFactTitle:      strings.TrimSpace(memoryFactTitle),
 		memoryInstructions:   memoryInstructions,
+		localProjectDirs:     localProjectDirs,
+		localMachine:         parseLocalMachine(opts),
 		configEnv:            configEnv,
 		activeIdx:            -1,
 	}, nil
@@ -171,6 +179,8 @@ func normalizeMode(raw string) string {
 		return "auto-edit"
 	case "full-auto", "fullauto", "full_auto", "auto":
 		return "full-auto"
+	case "workspace", "local":
+		return "workspace"
 	case "yolo", "bypass", "dangerously-bypass", "bypasspermissions", "bypass-permissions", "bypass_permissions":
 		return "yolo"
 	default:
@@ -413,6 +423,8 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 	appServerURL := a.appServerURL
 	codexHome := a.codexHome
 	permissionsProfile := a.permissionsProfile
+	localProjectDirs := a.localProjectDirs
+	localMachine := a.localMachine
 	cliBin := a.cliBin
 	cliExtraArgs := a.cliExtraArgs
 	workDir := a.workDir
@@ -479,6 +491,22 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 			}
 			slog.Warn("codex: failed to inherit global config into per-user codex_home", "codex_home", codexHome, "error", err)
 		}
+		if localMachine != nil {
+			if err := linkPlatformSkills(codexHome, sharedSkillsDir); err != nil {
+				slog.Warn("codex: failed to link the app's platform skills", "codex_home", codexHome, "error", err)
+			}
+			if err := writeDesktopAgents(codexHome, sharedSkillsDir, localMachine.UserCodexHome); err != nil {
+				slog.Warn("codex: failed to write the desktop platform rules", "codex_home", codexHome, "error", err)
+			}
+			if binary, err := os.Executable(); err == nil {
+				if err := linkDesktopSkills(codexHome, filepath.Join(filepath.Dir(binary), "..", "skills")); err != nil {
+					slog.Warn("codex: failed to link bundled desktop skills", "error", err)
+				}
+			}
+			if err := linkUserCodexAssets(codexHome, localMachine.UserCodexHome); err != nil {
+				slog.Warn("codex: failed to link the person's Codex skills", "codex_home", codexHome, "error", err)
+			}
+		}
 	}
 
 	if provName != "" {
@@ -491,7 +519,12 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 	}
 
 	if backend == "app_server" {
-		return newAppServerSession(ctx, appServerURL, workDir, model, reasoningEffort, mode, permissionsProfile, sessionID, baseURL, provName, extraEnv, codexHome, runtime)
+		session, err := newAppServerSession(ctx, localMachine, appServerURL, workDir, model, reasoningEffort, mode, permissionsProfile, sessionID, baseURL, provName, extraEnv, codexHome, runtime)
+		if err == nil && permissionsProfile == "" {
+			session.localProjectDirs = localProjectDirs
+			session.localMachine = localMachine
+		}
+		return session, err
 	}
 	if codexHome != "" {
 		extraEnv = append(extraEnv, "CODEX_HOME="+codexHome)
@@ -632,6 +665,18 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if a.memoryInstructions != "" {
 		opts["memory_instructions"] = a.memoryInstructions
+	}
+	// Brand agents on a desktop machine keep its granted folders and its
+	// description; without them a conversation could not work in a folder.
+	if len(a.localProjectDirs) > 0 {
+		opts["local_project_dirs"] = append([]string(nil), a.localProjectDirs...)
+	}
+	if m := a.localMachine; m != nil {
+		opts["local_machine_name"] = m.Name
+		opts["local_machine_system"] = m.System
+		opts["local_computer_control"] = m.ComputerControl
+		opts["local_permission_file"] = m.PermissionFile
+		opts["local_user_codex_home"] = m.UserCodexHome
 	}
 	return opts
 }

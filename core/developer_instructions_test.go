@@ -49,9 +49,20 @@ func TestDeveloperInstructionsRejectUnsupportedAdaptersAndMalformedPolicy(t *tes
 	if err := sendWithSessionRuntime(&stubAgentSession{}, SessionRuntime{DeveloperInstructions: "policy"}, "task", nil, nil); err == nil {
 		t.Fatal("unsupported adapter silently dropped developer instructions")
 	}
-	for _, invalid := range []string{strings.Repeat("x", 32*1024+1), string([]byte{0xff})} {
+	for _, invalid := range []string{strings.Repeat("x", MaxDeveloperInstructionsBytes+1), string([]byte{0xff})} {
 		if err := sendWithSessionRuntime(&developerPolicySession{}, SessionRuntime{DeveloperInstructions: invalid}, "task", nil, nil); err == nil {
 			t.Fatal("malformed policy was accepted")
 		}
+	}
+}
+
+// Portal moves a conversation's fixed rules (~25 KB) into this lane on top of its ~24 KB policy.
+func TestDeveloperInstructionsAcceptConversationRulesAboveTheOldLimit(t *testing.T) {
+	policy := strings.Repeat("规", 20*1024) // 60 KiB of UTF-8
+	if err := ValidateDeveloperInstructions(policy); err != nil {
+		t.Fatalf("conversation-sized policy rejected: %v", err)
+	}
+	if err := ValidateDeveloperInstructions(strings.Repeat("x", MaxDeveloperInstructionsBytes)); err != nil {
+		t.Fatalf("policy at the limit rejected: %v", err)
 	}
 }

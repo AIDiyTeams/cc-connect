@@ -123,6 +123,11 @@ func (s *appServerSession) webSearchScenario(supplement bool) webSearchScenario 
 }
 
 func (s *appServerSession) webSearchQueryMaxRunes() int {
+	if webSearchRelayURL() != "" {
+		// The cloud host's default first provider; a longer query comes back
+		// with the limit of the provider actually configured there.
+		return webSearchQueryLimit(webSearchProviderDeepSeek)
+	}
 	config, err := loadWebSearchConfig()
 	if err != nil {
 		return webSearchMaxQueryRunes
@@ -144,6 +149,9 @@ func (s *appServerSession) webSearchToolAvailable() bool {
 	s.runtimeMu.RUnlock()
 	if !conversation {
 		return false
+	}
+	if webSearchRelayURL() != "" {
+		return true
 	}
 	config, err := loadWebSearchConfig()
 	if err != nil {
@@ -243,6 +251,14 @@ type webSearchLookup struct {
 
 // runWebSearch implements lookupWeb for every entry.
 func (s *appServerSession) runWebSearch(entry, query string, limit int, supplement bool) (webSearchLookup, error) {
+	if relay := webSearchRelayURL(); relay != "" {
+		return s.relayWebSearch(relay, entry, query, limit)
+	}
+	return s.searchProviders(entry, query, limit, supplement)
+}
+
+// searchProviders runs the configured provider chain on this host.
+func (s *appServerSession) searchProviders(entry, query string, limit int, supplement bool) (webSearchLookup, error) {
 	scenario := s.webSearchScenario(supplement)
 	config, err := loadWebSearchConfig()
 	if err != nil {

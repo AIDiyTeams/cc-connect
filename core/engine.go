@@ -3724,6 +3724,10 @@ func (e *Engine) RespondInteractionTextWithAuthority(sessionKey, interactionID, 
 	}
 	state.mu.Lock()
 	state.pending = nil
+	// "Allow for this conversation" approves the requests that follow, as /yolo does.
+	if pending.InteractionKind == InteractionKindApproval && strings.EqualFold(strings.TrimSpace(decision), "allow_all") {
+		state.approveAll = true
+	}
 	state.mu.Unlock()
 	pending.resolve()
 	return nil

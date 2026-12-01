@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
@@ -1185,7 +1186,25 @@ func (bp *BridgePlatform) SendInteraction(ctx context.Context, replyCtx any, req
 	if request.Blocking != nil {
 		message["blocking"] = *request.Blocking
 	}
+	if request.Kind == InteractionKindApproval {
+		// The person decides on the exact command or change, as in Codex.
+		message["tool_name"] = boundedOpaqueValue(request.ToolName, 64)
+		message["input_preview"] = boundedPreview(request.InputPreview, 4000)
+	}
 	return bp.server.sendToAdapter(rc.Platform, message)
+}
+
+// boundedPreview keeps a human-readable preview within max bytes on a rune boundary.
+func boundedPreview(value string, max int) string {
+	value = strings.TrimSpace(value)
+	if len(value) <= max {
+		return value
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut] + "…"
 }
 
 func (bp *BridgePlatform) UpdateMessage(ctx context.Context, replyCtx any, content string) error {
@@ -1666,7 +1685,7 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 		// team_coordination_tool_v1: a runtime cmo_api gives the Agent the typed
 		// tomako_team_coordination tool, so Portal may name it in the prompt.
 		// execution_profile_v1: an unattended runtime gets no tool that waits on a person.
-		"runtime_capabilities": []string{"interaction_text_v1", "turn_steer_v1", "output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1"},
+		"runtime_capabilities": []string{"interaction_text_v1", "turn_steer_v1", "authority_rotation_v1", "output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1"},
 		"instance_id":          bs.instanceID,
 	}); err != nil {
 		slog.Debug("bridge: write register ack failed", "error", err)
@@ -1719,6 +1738,8 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 			go adapter.handleSteer(raw)
 		case "respond_interaction":
 			adapter.handleRespondInteraction(raw)
+		case "rotate_authority":
+			adapter.handleRotateAuthority(raw)
 		case "preview_ack":
 			adapter.handlePreviewAck(raw)
 		case "structured_result_ack":
@@ -1956,6 +1977,7 @@ func normalizeSessionRuntime(runtime SessionRuntime) SessionRuntime {
 		runtime.WebSearch = ""
 	}
 	runtime.RouteGrant = boundedSecretValue(runtime.RouteGrant, 12*1024)
+	runtime.WorkingDir = boundedSecretValue(runtime.WorkingDir, 1024)
 	runtime.RoutePolicyID = boundedOpaqueValue(runtime.RoutePolicyID, 64)
 	runtime.InferenceRequestID = boundedOpaqueValue(runtime.InferenceRequestID, 96)
 	runtime.WorkspaceID = boundedOpaqueValue(runtime.WorkspaceID, 64)

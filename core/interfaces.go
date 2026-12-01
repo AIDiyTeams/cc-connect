@@ -606,6 +606,13 @@ type CapabilityAuthorityRefresher interface {
 	RefreshCapabilityAuthority(runtime SessionRuntime) error
 }
 
+// CapabilityTokenRotator replaces the credentials of a turn that is still running, before
+// they expire. Only credentials the turn already holds are replaced: a rotation never adds
+// a credential, a team tool or an employee binding the turn did not start with.
+type CapabilityTokenRotator interface {
+	RotateCapabilityTokens(runtime SessionRuntime) error
+}
+
 // NativeOutputSchemaSession opts into enforcing Runtime.OutputSchema in the
 // model runtime, rather than treating the schema as instructions in the prompt.
 type NativeOutputSchemaSession interface {

@@ -250,6 +250,11 @@ type appServerSession struct {
 	// Resumed threads may retain a previous turn's collaboration instructions.
 	// A later unscoped turn must explicitly restore Codex's built-in default.
 	developerInstructionsManaged bool
+	proposedPlan                 string // plan mode: the plan item of this turn, until its message arrives
+	// Folders on the user's machine granted from the desktop app; see local_projects.go.
+	localProjectDirs []string
+	// The user's computer when running in the desktop app; nil on cloud hosts.
+	localMachine *localMachine
 	// Catalog and filesystem exclusions are immutable for a launched process.
 	workbenchSkillScope *bool
 
@@ -274,7 +279,7 @@ const (
 	appServerUsageRefreshTimeout = 1500 * time.Millisecond
 )
 
-func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode, permissionsProfile, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, startupRuntime ...core.SessionRuntime) (*appServerSession, error) {
+func newAppServerSession(ctx context.Context, machine *localMachine, url, workDir, model, effort, mode, permissionsProfile, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, startupRuntime ...core.SessionRuntime) (*appServerSession, error) {
 	sessionStartedAt := time.Now()
 	sessionCtx, cancel := context.WithCancel(ctx)
 	s := &appServerSession{
@@ -382,7 +387,13 @@ func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode,
 
 	s.startupToolOutputTokens = toolOutputTokensFor(s.model, s.nativeWebModelCatalog)
 	connectStartedAt := time.Now()
-	if err := s.connect(); err != nil {
+	args := s.startupArgs()
+	if machine != nil && !brokerRequired {
+		// Remote desktop connectors can finish discovery after Codex's one-second
+		// default. Give them a shared deadline before the first model request.
+		args = append(args, "-c", "mcp_optional_startup_grace_ms=4000")
+	}
+	if err := s.connect(args); err != nil {
 		s.capabilityBroker.close()
 		removeTaskRuntimeEnv(s.privateCatalogEnvFile)
 		removeTaskRuntimeEnv(s.taskRuntimeEnvFile)
@@ -452,8 +463,8 @@ func (s *appServerSession) startupArgs() []string {
 	return args
 }
 
-func (s *appServerSession) connect() error {
-	cmd := exec.CommandContext(s.ctx, "codex", s.startupArgs()...)
+func (s *appServerSession) connect(args []string) error {
+	cmd := exec.CommandContext(s.ctx, "codex", args...)
 	cmd.Dir = s.workDir
 	env := append([]string(nil), s.extraEnv...)
 	// Node/MCP child tools inherit the app-server environment, not the shell
@@ -614,7 +625,7 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 	params := map[string]any{
 		"experimentalRawEvents":  false,
 		"persistExtendedHistory": false,
-		"cwd":                    s.workDir,
+		"cwd":                    s.turnCwd(),
 		"config":                 config,
 	}
 	if model := s.GetModel(); model != "" {
@@ -697,11 +708,28 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 	if profile := strings.TrimSpace(s.permissionsProfile); profile != "" {
 		params["permissions"] = profile
 		params["approvalPolicy"] = "never"
+	} else if s.localMachine != nil {
+		// The thread starts under the person's current mode; each turn re-applies it.
+		approval, sandbox := localTurnPolicy(s.localMachine.permissionMode(), nil)
+		params["approvalPolicy"] = approval
+		params["sandbox"] = map[string]string{"readOnly": "read-only", "dangerFullAccess": "danger-full-access"}[sandbox["type"].(string)]
+		if params["sandbox"] == "" {
+			params["sandbox"] = "workspace-write"
+		}
 	} else if approval, sandbox := appServerModeSettings(s.mode); approval != "" {
 		params["approvalPolicy"] = approval
 		if sandbox != "" {
 			params["sandbox"] = sandbox
 		}
+	}
+	if len(s.localProjectDirs) > 0 && params["sandbox"] == "workspace-write" {
+		roots := append([]string(nil), s.localProjectDirs...)
+		// The working folder may be a granted project; Tomako's own workspace
+		// stays writable for its outputs.
+		if s.localMachine != nil {
+			roots = append(roots, s.workDir)
+		}
+		config["sandbox_workspace_write.writable_roots"] = roots
 	}
 	s.applyPublicResearchProfile(params, config)
 	s.shareFencedPromptPrefix(params, config)
@@ -710,6 +738,10 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 
 func appServerModeSettings(mode string) (approval string, sandbox string) {
 	switch normalizeMode(mode) {
+	case "workspace":
+		// The local default, as in Codex on a developer's own machine: edits
+		// inside the writable roots run freely; anything beyond asks first.
+		return "on-request", "workspace-write"
 	case "auto-edit", "full-auto":
 		return "never", "workspace-write"
 	case "yolo":
@@ -821,6 +853,9 @@ func (s *appServerSession) Send(prompt string, images []core.ImageAttachment, fi
 		})
 	}
 
+	if _, err := s.turnWorkingDir(); err != nil {
+		return err
+	}
 	turnStartedAt := time.Now()
 	var resp turnStartResponse
 	if err := s.request("turn/start", s.turnStartParams(threadID, input), &resp); err != nil {
@@ -830,6 +865,7 @@ func (s *appServerSession) Send(prompt string, images []core.ImageAttachment, fi
 		return fmt.Errorf("codex app-server turn/start returned empty turn id")
 	}
 	s.emitLifecycle("agent_turn_started", time.Since(turnStartedAt))
+	s.reportDesktopActivity("turn_started", false, "")
 
 	s.stateMu.Lock()
 	s.currentTurn = resp.Turn.ID
@@ -857,7 +893,7 @@ func (s *appServerSession) turnStartParams(threadID string, input []map[string]a
 	params := map[string]any{
 		"threadId": threadID,
 		"input":    input,
-		"cwd":      s.workDir,
+		"cwd":      s.turnCwd(),
 	}
 	if model := s.GetModel(); model != "" {
 		params["model"] = model
@@ -877,10 +913,24 @@ func (s *appServerSession) turnStartParams(threadID string, input []map[string]a
 	if profile := strings.TrimSpace(s.permissionsProfile); profile != "" {
 		params["permissions"] = profile
 		params["approvalPolicy"] = "never"
+	} else if s.localMachine != nil {
+		// A desktop turn runs under the mode the person chose on this computer.
+		approval, sandbox := localTurnPolicy(s.localMachine.permissionMode(), s.localWritableRoots())
+		params["approvalPolicy"] = approval
+		params["sandboxPolicy"] = sandbox
 	} else if approval, _ := appServerModeSettings(s.mode); approval != "" {
 		params["approvalPolicy"] = approval
 	}
 	return params
+}
+
+// localWritableRoots are the granted folders plus Tomako's own workspace.
+func (s *appServerSession) localWritableRoots() []string {
+	roots := append([]string(nil), s.localProjectDirs...)
+	if s.workDir != "" {
+		roots = append(roots, s.workDir)
+	}
+	return roots
 }
 
 // SetSessionRuntime applies a control-plane snapshot to this app-server
@@ -923,7 +973,8 @@ func (s *appServerSession) SetSessionRuntime(runtime core.SessionRuntime) error 
 	s.taskRuntimeEnvFile = envFile
 	searchChanged := s.webSearch != normalizeWebSearch(runtime.WebSearch)
 	profileChanged := s.runtime.Unattended() != runtime.Unattended() || s.runtime.ToolProfile != runtime.ToolProfile || s.runtime.FirstVisitSearch != runtime.FirstVisitSearch ||
-		s.runtime.ResearchSearchSupplement != runtime.ResearchSearchSupplement
+		s.runtime.ResearchSearchSupplement != runtime.ResearchSearchSupplement ||
+		researchExternalDataEnabled(s.runtime) != researchExternalDataEnabled(runtime)
 	previousReasoningCapability := needsReasoningCapability(s.model, s.effort)
 	s.runtime = runtime
 	// A CMO turn may need the team coordination fallback below its policy.
@@ -1003,6 +1054,40 @@ func (s *appServerSession) RefreshCapabilityAuthority(fresh core.SessionRuntime)
 	return nil
 }
 
+// RotateCapabilityTokens renews the credentials of the running task. Each credential is
+// replaced only when the turn already holds one; nothing else about the turn changes.
+func (s *appServerSession) RotateCapabilityTokens(fresh core.SessionRuntime) error {
+	if !s.alive.Load() {
+		return fmt.Errorf("session is closed")
+	}
+	s.runtimeMu.Lock()
+	defer s.runtimeMu.Unlock()
+	runtime := s.runtime
+	taskID := strings.TrimSpace(fresh.TaskID)
+	if taskID == "" || taskID != strings.TrimSpace(runtime.TaskID) ||
+		fresh.WorkspaceID != runtime.WorkspaceID || fresh.BrandID != runtime.BrandID {
+		return fmt.Errorf("authority belongs to another task")
+	}
+	rotate := func(current *string, next string) {
+		if strings.TrimSpace(*current) != "" && strings.TrimSpace(next) != "" {
+			*current = next
+		}
+	}
+	rotate(&runtime.MachineCapabilityToken, fresh.MachineCapabilityToken)
+	rotate(&runtime.ImageCapabilityToken, fresh.ImageCapabilityToken)
+	rotate(&runtime.DocumentCapabilityToken, fresh.DocumentCapabilityToken)
+	rotate(&runtime.EmployeeCommandCapabilityToken, fresh.EmployeeCommandCapabilityToken)
+	rotate(&runtime.ProductUpdateCapabilityToken, fresh.ProductUpdateCapabilityToken)
+	rotate(&runtime.TaskAuthorityEnvelopeB64, fresh.TaskAuthorityEnvelopeB64)
+	envFile, err := s.writeSessionRuntime(runtime)
+	if err != nil {
+		return err
+	}
+	s.taskRuntimeEnvFile = envFile
+	s.runtime = runtime
+	return nil
+}
+
 func (s *appServerSession) currentTaskRuntimeEnvFile() string {
 	s.runtimeMu.RLock()
 	defer s.runtimeMu.RUnlock()
@@ -1026,14 +1111,30 @@ func (s *appServerSession) SupportsDeveloperInstructions() bool { return true }
 // turn/start collaboration settings emit developer-role context updates while
 // retaining the same thread and its history. They also override model/effort,
 // so repeat the effective values rather than selecting a preset's defaults.
+const defaultModePrefix = "You are in Default mode. The following current application instructions replace earlier application instructions in this collaboration-mode block and remain in effect until replaced by later collaboration instructions.\n\n"
+
 func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 	s.runtimeMu.RLock()
 	defer s.runtimeMu.RUnlock()
-	if !s.developerInstructionsManaged {
+	local := ""
+	if s.runtime.ToolProfile != core.ToolProfilePublicResearch {
+		workingDir := ""
+		if dir, err := resolveWorkingDir(s.localMachine, s.localProjectDirs, s.runtime.WorkingDir, s.workDir); err == nil && dir != s.workDir {
+			workingDir = dir
+		}
+		local = localMachineInstructions(s.localMachine, s.localProjectDirs, workingDir, s.workDir)
+	}
+	// A desktop machine always describes itself, even on turns where the
+	// application sends no policy of its own.
+	if !s.developerInstructionsManaged && local == "" {
 		return nil
 	}
 	var instructions any
+	plan := s.localMachine.planMode()
 	policy := s.runtime.DeveloperInstructions
+	if local != "" {
+		policy = strings.TrimRight(local+"\n\n"+policy, "\n")
+	}
 	if s.runtime.ToolProfile != core.ToolProfilePublicResearch && imageRuntimeAuthorized(s.runtime) {
 		policy = imageFramingInstructions + "\n\n" + imageSchedulingInstructions + "\n\n" + policy
 	}
@@ -1041,7 +1142,7 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 		policy = teamCoordinationHelperFallback + "\n\n" + policy
 	}
 	if policy != "" {
-		prefix := "You are in Default mode. The following current application instructions replace earlier application instructions in this collaboration-mode block and remain in effect until replaced by later collaboration instructions.\n\n"
+		prefix := defaultModePrefix
 		// Describe only the directory prepared for this fenced workspace. A
 		// resumed thread may report another cwd; never advertise its old path.
 		if tmpDir := envValue(s.extraEnv, "TMPDIR"); s.runtime.ToolProfile != core.ToolProfilePublicResearch && strings.TrimSpace(s.permissionsProfile) != "" &&
@@ -1059,14 +1160,22 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 				prefix += fmt.Sprintf("Scratch files: use unique paths under %q (TMPDIR), the prepared workspace temporary directory shared by shell and view_image. /tmp is command-local and disappears. Keep deliverables in their intended locations.\n\n", tmpDir)
 			}
 		}
+		if plan {
+			// Codex's Plan mode rules lead; the application's instructions follow them.
+			prefix = planModeTemplate + planModeApplicationHeading + strings.TrimPrefix(prefix, defaultModePrefix)
+		}
 		instructions = prefix + policy
 	}
 	var effort any
 	if s.effort != "" {
 		effort = s.effort
 	}
+	mode := "default"
+	if plan {
+		mode = "plan"
+	}
 	return map[string]any{
-		"mode": "default",
+		"mode": mode,
 		"settings": map[string]any{
 			"model":            s.model,
 			"reasoning_effort": effort,
@@ -1185,6 +1294,8 @@ func (s *appServerSession) handleServerRequest(probe map[string]json.RawMessage)
 		s.handleApprovalRequest(rawID, method, params)
 	case "item/permissions/requestApproval":
 		s.handlePermissionsApproval(rawID, params)
+	case "mcpServer/elicitation/request":
+		s.handleMcpElicitation(rawID, params)
 	case "item/tool/requestUserInput":
 		s.handleRequestUserInput(rawID, params)
 	case "item/tool/call":
@@ -1195,6 +1306,126 @@ func (s *appServerSession) handleServerRequest(probe map[string]json.RawMessage)
 			"error": map[string]any{"code": -32601, "message": "method not found"},
 		})
 	}
+}
+
+// handleMcpElicitation answers Codex's confirmation before an MCP tool call
+// (an elicitation with an empty form). The person sees which server and tool
+// will run with which arguments, as in Codex. Forms that ask for real input are
+// declined: the bridge has no field-by-field MCP form yet.
+func (s *appServerSession) handleMcpElicitation(rawID json.RawMessage, paramsRaw json.RawMessage) {
+	var params struct {
+		ServerName      string         `json:"serverName"`
+		Message         string         `json:"message"`
+		RequestedSchema map[string]any `json:"requestedSchema"`
+		Meta            map[string]any `json:"_meta"`
+	}
+	reply := func(action string) {
+		_ = s.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID,
+			"result": map[string]any{"action": action, "content": nil, "_meta": nil}})
+	}
+	if err := json.Unmarshal(paramsRaw, &params); err != nil {
+		reply("decline")
+		return
+	}
+	if s.unattended() {
+		// Nobody is there to answer; the tool is told so instead of waiting.
+		reply("decline")
+		return
+	}
+	requestID := string(rawID)
+	if properties, _ := params.RequestedSchema["properties"].(map[string]any); len(properties) > 0 {
+		s.handleMcpForm(rawID, requestID, params.ServerName, params.Message, params.RequestedSchema, reply)
+		return
+	}
+	toolName, toolInput := mcpApprovalPreview(params.ServerName, params.Message, params.Meta)
+	ch := make(chan core.PermissionResult, 1)
+	s.approvalsMu.Lock()
+	s.pendingApprovals[requestID] = ch
+	s.approvalsMu.Unlock()
+
+	s.flushPendingAsThinking()
+	s.emit(core.Event{Type: core.EventPermissionRequest, RequestID: requestID, ToolName: toolName,
+		ToolInput: toolInput, ToolInputRaw: map[string]any{"server": params.ServerName}})
+
+	go func() {
+		timer := time.NewTimer(5 * time.Minute)
+		defer timer.Stop()
+		var result core.PermissionResult
+		select {
+		case result = <-ch:
+		case <-s.ctx.Done():
+			result = core.PermissionResult{Behavior: "deny"}
+		case <-timer.C:
+			result = core.PermissionResult{Behavior: "deny"}
+		}
+		s.approvalsMu.Lock()
+		delete(s.pendingApprovals, requestID)
+		s.approvalsMu.Unlock()
+		if strings.EqualFold(result.Behavior, "allow") {
+			reply("accept")
+		} else {
+			reply("decline")
+		}
+	}()
+}
+
+// handleMcpForm shows a tool's question on the form card and answers the tool
+// with the person's typed values, or tells it the request was cancelled.
+func (s *appServerSession) handleMcpForm(rawID json.RawMessage, requestID, server, message string, schema map[string]any, reply func(string)) {
+	form, questions, fields, ok := mcpForm(server, message, schema)
+	if !ok {
+		slog.Warn("codex app-server: MCP form declined, its schema is not a flat form", "server", server)
+		reply("decline")
+		return
+	}
+	ch := make(chan core.PermissionResult, 1)
+	s.approvalsMu.Lock()
+	s.pendingApprovals[requestID] = ch
+	s.approvalsMu.Unlock()
+
+	s.flushPendingAsThinking()
+	s.emit(core.Event{Type: core.EventPermissionRequest, RequestID: requestID, ToolName: "AskUserQuestion", ToolInput: form.Title,
+		ToolInputRaw: map[string]any{"form": form, "questions": questions, "server": server}, Questions: questions, Form: &form})
+
+	go func() {
+		var result core.PermissionResult
+		select {
+		case result = <-ch:
+		case <-s.ctx.Done():
+			result = core.PermissionResult{Behavior: "deny"}
+		}
+		s.approvalsMu.Lock()
+		delete(s.pendingApprovals, requestID)
+		s.approvalsMu.Unlock()
+		content, answered := mcpFormContent(questions, fields, result)
+		if !answered {
+			reply("cancel")
+			return
+		}
+		_ = s.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID,
+			"result": map[string]any{"action": "accept", "content": content, "_meta": nil}})
+	}()
+}
+
+// mcpApprovalPreview names the tool ("aisa · batch_use") and shows Codex's
+// question with the arguments the tool will receive.
+func mcpApprovalPreview(server, message string, meta map[string]any) (string, string) {
+	server = strings.TrimPrefix(strings.TrimPrefix(server, "tomako_desktop_user_"), "tomako_desktop_")
+	tool, _ := meta["tool_title"].(string)
+	if tool == "" {
+		tool, _ = meta["tool_name"].(string)
+	}
+	name := "MCP · " + server
+	if tool != "" {
+		name += " · " + tool
+	}
+	preview := strings.TrimSpace(message)
+	if params, ok := meta["tool_params"]; ok && params != nil {
+		if encoded, err := json.MarshalIndent(params, "", "  "); err == nil {
+			preview = strings.TrimSpace(preview + "\n" + string(encoded))
+		}
+	}
+	return name, preview
 }
 
 func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method string, paramsRaw json.RawMessage) {
@@ -1392,8 +1623,24 @@ func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRa
 		s.writeDynamicToolResponse(rawID, false, "invalid tool arguments")
 		return
 	}
-	if s.publicResearch() && params.Tool != webSearchToolName && params.Tool != webReadToolName {
+	if s.publicResearch() && params.Tool != webSearchToolName && params.Tool != webReadToolName &&
+		(params.Tool != externalDataToolName || !s.researchExternalData()) {
 		s.writeDynamicToolResponse(rawID, false, "this research turn only permits public search and page reading")
+		return
+	}
+	if params.Tool == externalDataToolName {
+		if !s.researchExternalData() {
+			s.writeDynamicToolResponse(rawID, false, "external data is not available for this task")
+			return
+		}
+		go func() {
+			result, err := s.callExternalData(params.Arguments)
+			if err != nil {
+				s.writeDynamicToolResponse(rawID, false, err.Error())
+				return
+			}
+			s.writeDynamicToolResponse(rawID, true, result)
+		}()
 		return
 	}
 	if params.Tool == formToolName {
@@ -2439,6 +2686,17 @@ func (s *appServerSession) Events() <-chan core.Event {
 	return s.events
 }
 
+func (s *appServerSession) notificationForOtherThread(paramsRaw json.RawMessage) bool {
+	var scope struct {
+		ThreadID string `json:"threadId"`
+	}
+	if json.Unmarshal(paramsRaw, &scope) != nil || scope.ThreadID == "" {
+		return false
+	}
+	current := s.CurrentSessionID()
+	return current != "" && scope.ThreadID != current
+}
+
 func (s *appServerSession) CurrentSessionID() string {
 	v, _ := s.threadID.Load().(string)
 	return v
@@ -2653,12 +2911,19 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 }
 
 func (s *appServerSession) handleNotification(method string, paramsRaw json.RawMessage) {
+	// Codex reports a sub-agent's thread (spawn_agent) on this same connection.
+	// Only this session's own thread drives its turn and reply; the sub-agent's
+	// result reaches the parent through the tool call that started it.
+	if s.notificationForOtherThread(paramsRaw) {
+		return
+	}
 	switch method {
 	case "turn/started":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
 			s.stateMu.Lock()
 			s.currentTurn = notif.Turn.ID
+			s.proposedPlan = ""
 			s.pendingMsgs = s.pendingMsgs[:0]
 			s.commentaryItems = nil
 			s.commentaryStreams = nil
@@ -2700,6 +2965,15 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			s.handleItemCompleted(notif.Item)
 		}
 
+	case "turn/diff/updated":
+		var notif struct {
+			TurnID string `json:"turnId"`
+			Diff   string `json:"diff"`
+		}
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+			s.recordTurnChanges(notif.TurnID, notif.Diff)
+		}
+
 	case "turn/completed":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
@@ -2711,6 +2985,7 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			case notif.Turn.Error != nil && strings.TrimSpace(notif.Turn.Error.Message) != "":
 				turnErr = fmt.Errorf("codex app-server turn failed: %s", notif.Turn.Error.Message)
 			case notif.Turn.Status == "interrupted" && s.endRequestedInterrupt(notif.Turn.ID):
+				s.reportDesktopActivity("turn_ended", false, "")
 				return
 			case notif.Turn.Status == "failed", notif.Turn.Status == "interrupted":
 				turnErr = fmt.Errorf("codex app-server turn %s", notif.Turn.Status)
@@ -2881,6 +3156,17 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 			s.emit(core.Event{Type: core.EventThinking, Content: text, ContentKind: reasoningKind(item)})
 		}
 
+	case "plan":
+		// Plan mode ends a turn with the proposed plan as its own item: Codex
+		// cuts it out of the agent's message, which follows. It is kept until
+		// that message arrives so it lands where the Agent wrote it.
+		text, _ := item["text"].(string)
+		if strings.TrimSpace(text) != "" {
+			s.stateMu.Lock()
+			s.proposedPlan = text
+			s.stateMu.Unlock()
+		}
+
 	case "agentMessage":
 		s.stateMu.Lock()
 		if itemID != "" && s.completedMessageItems[itemID] {
@@ -2915,6 +3201,9 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		s.stateMu.Unlock()
 		if item["phase"] == "final_answer" || knownFinal {
 			s.flushPendingAsThinking()
+			s.stateMu.Lock()
+			text, s.proposedPlan = withProposedPlan(text, s.proposedPlan), ""
+			s.stateMu.Unlock()
 			prose, written := splitWrittenToolCall(text)
 			s.stateMu.Lock()
 			if written {
@@ -3318,6 +3607,17 @@ func rpcIDToInt64(v any) (int64, bool) {
 }
 
 func (s *appServerSession) completeTurn(turnID string, turnErr error) {
+	// A plan whose message never came is still the turn's answer.
+	s.stateMu.Lock()
+	plan := s.proposedPlan
+	s.proposedPlan = ""
+	if plan != "" && turnErr == nil {
+		s.replyShownFinal = true
+	}
+	s.stateMu.Unlock()
+	if plan != "" && turnErr == nil {
+		s.emit(core.Event{Type: core.EventText, Content: plan, ResponseSource: "native_final"})
+	}
 	voiceResult := ""
 	if turnErr == nil && s.isUserVoiceJudgmentRuntime() {
 		voiceResult, turnErr = s.userVoiceJudgmentResult()
@@ -3613,6 +3913,7 @@ func (s *appServerSession) flushPendingAsText() {
 }
 
 func (s *appServerSession) emit(event core.Event) {
+	s.reportDesktopEvent(event)
 	select {
 	case s.events <- event:
 	default:

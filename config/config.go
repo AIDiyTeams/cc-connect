@@ -164,6 +164,11 @@ type BridgeConfig struct {
 	Path        string   `toml:"path,omitempty"`         // URL path; default "/bridge/ws"
 	CORSOrigins []string `toml:"cors_origins,omitempty"` // allowed CORS origins; empty = no CORS
 	Insecure    *bool    `toml:"insecure,omitempty"`     // allow running without token (local dev only); default false
+	// DialURL switches the bridge to dial-out mode: instead of listening on
+	// host:port, cc-connect connects to this wss:// URL and serves the same
+	// protocol over it. Used on user machines the platform cannot reach.
+	// The token is sent as "Authorization: Bearer <token>".
+	DialURL string `toml:"dial_url,omitempty"`
 	// TokenStreamReplyPrefixes selects which reply_ctx values use by-token
 	// reply_stream when the adapter declares token_stream. Empty → ["cmsg-"]
 	// (Tomako Studio chat). Factory / other backends can set e.g. ["chat-", "job-"].
@@ -229,6 +234,10 @@ type ManagementConfig struct {
 	Port        int      `toml:"port,omitempty"`         // listen port; default 9820
 	Token       string   `toml:"token,omitempty"`        // shared secret for authentication; required
 	CORSOrigins []string `toml:"cors_origins,omitempty"` // allowed CORS origins; empty = no CORS
+	// ModelRelayUpstream enables /api/v1/model-relay/responses, which forwards
+	// granted model calls of desktop machines to this gateway base URL
+	// (e.g. http://127.0.0.1:11446/v1). Empty disables the relay.
+	ModelRelayUpstream string `toml:"model_relay_upstream,omitempty"`
 }
 
 // Display mode constants.
