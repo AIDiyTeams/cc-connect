@@ -812,6 +812,23 @@ func TestAppServerSession_ToolEventsKeepStableTraceID(t *testing.T) {
 	}
 }
 
+func TestAppServerSession_ContextCompactionIsAPublicReceipt(t *testing.T) {
+	s := &appServerSession{events: make(chan core.Event, 4)}
+	item := map[string]any{"type": "contextCompaction", "id": "compact-1"}
+	s.handleItemStarted(item)
+	started := <-s.events
+	if started.Type != core.EventToolUse || started.TraceID != "compact-1" || started.PublicActivity == nil ||
+		*started.PublicActivity != (core.PublicActivity{Kind: "context_compaction", Status: "running"}) {
+		t.Fatalf("started = %#v", started)
+	}
+	s.handleItemCompleted(item)
+	completed := <-s.events
+	if completed.Type != core.EventToolResult || completed.TraceID != "compact-1" || completed.PublicActivity == nil ||
+		*completed.PublicActivity != (core.PublicActivity{Kind: "context_compaction", Status: "returned"}) {
+		t.Fatalf("completed = %#v", completed)
+	}
+}
+
 func TestAppServerSession_WebActionsPreserveURLsAndAllQueries(t *testing.T) {
 	for _, action := range []map[string]any{
 		{"type": "openPage", "url": "https://example.com/alternatives"},
