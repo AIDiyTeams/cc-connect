@@ -1480,10 +1480,13 @@ func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method s
 		return
 	}
 
-	toolName, toolInput := method, appServerJSON(params)
+	toolName, toolInput, approvalReason := method, appServerJSON(params), ""
 	switch method {
 	case "item/commandExecution/requestApproval":
 		toolName = "Bash"
+		// The Agent's own explanation (its escalation justification) is what the person can judge;
+		// the command and folder below stay available for whoever wants the exact detail.
+		approvalReason, _ = params["reason"].(string)
 		if cmd, _ := params["command"].(string); cmd != "" {
 			toolInput = cmd
 			if cwd, _ := params["cwd"].(string); cwd != "" {
@@ -1504,11 +1507,12 @@ func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method s
 
 	s.flushPendingAsThinking()
 	s.emit(core.Event{
-		Type:         core.EventPermissionRequest,
-		RequestID:    requestID,
-		ToolName:     toolName,
-		ToolInput:    toolInput,
-		ToolInputRaw: params,
+		Type:           core.EventPermissionRequest,
+		RequestID:      requestID,
+		ToolName:       toolName,
+		ToolInput:      toolInput,
+		ToolInputRaw:   params,
+		ApprovalReason: strings.TrimSpace(approvalReason),
 	})
 
 	go func() {

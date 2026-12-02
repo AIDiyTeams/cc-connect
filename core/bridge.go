@@ -1211,6 +1211,9 @@ func (bp *BridgePlatform) SendInteraction(ctx context.Context, replyCtx any, req
 		// The person decides on the exact command or change, as in Codex.
 		message["tool_name"] = boundedOpaqueValue(request.ToolName, 64)
 		message["input_preview"] = boundedPreview(request.InputPreview, 4000)
+		if reason := boundedPreview(request.Reason, 1000); reason != "" {
+			message["approval_reason"] = reason
+		}
 	}
 	return bp.server.sendToAdapter(rc.Platform, message)
 }
