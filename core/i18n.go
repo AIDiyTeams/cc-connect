@@ -182,6 +182,7 @@ const (
 	MsgToolAllowedNew            MsgKey = "tool_allowed_new"
 	MsgError                     MsgKey = "error"
 	MsgSessionNotFound           MsgKey = "session_not_found"
+	MsgScratchQuotaExceeded      MsgKey = "scratch_quota_exceeded"
 	MsgFailedToStartAgentSession MsgKey = "failed_to_start_agent_session"
 	MsgFailedToDeleteSession     MsgKey = "failed_to_delete_session"
 	MsgEmptyResponse             MsgKey = "empty_response"
@@ -817,6 +818,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 會話已過期，請發送 /new 開始新會話",
 		LangJapanese:           "⚠️ セッションが期限切れです。/new で新しい会話を開始してください。",
 		LangSpanish:            "⚠️ Sesión expirada. Usa /new para iniciar una nueva conversación.",
+	},
+	MsgScratchQuotaExceeded: {
+		LangEnglish:            "⚠️ This conversation's temporary files passed the cloud limit, so this turn was stopped and its temporary directory was emptied. Cloud conversations can't install large runtimes such as machine-learning frameworks or models.",
+		LangChinese:            "⚠️ 这个对话的临时文件超过了云端上限，本轮已停止，临时目录已清空。云端对话不能安装机器学习框架、模型这类大型运行环境。",
+		LangTraditionalChinese: "⚠️ 這個對話的臨時檔案超過了雲端上限，本輪已停止，臨時目錄已清空。雲端對話不能安裝機器學習框架、模型這類大型執行環境。",
+		LangJapanese:           "⚠️ この会話の一時ファイルがクラウドの上限を超えたため、このターンを停止し一時ディレクトリを空にしました。クラウドの会話では機械学習フレームワークやモデルのような大きな実行環境はインストールできません。",
+		LangSpanish:            "⚠️ Los archivos temporales de esta conversación superaron el límite de la nube, así que se detuvo este turno y se vació su directorio temporal. Las conversaciones en la nube no pueden instalar entornos grandes como frameworks de aprendizaje automático o modelos.",
 	},
 	MsgFailedToStartAgentSession: {
 		LangEnglish:            "❌ Error: failed to start agent session",

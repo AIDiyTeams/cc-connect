@@ -242,6 +242,11 @@ type appServerSession struct {
 	securityStartupArgs   []string
 	privateCatalogEnvFile string
 	sandboxScratchDir     string
+	// Cloud scratch quota (scratch_quota.go): why the watcher stopped a turn, or a
+	// note for the next prompt when it emptied the directory between turns.
+	scratchQuotaMu        sync.Mutex
+	scratchQuotaErr       error
+	scratchQuotaNotice    bool
 	nativeWebModelCatalog string
 	// modelCatalogKind records which startup catalog the process runs with (see modelCatalogFor).
 	modelCatalogKind string
@@ -383,6 +388,9 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 		}
 		s.extraEnv = core.MergeEnv(s.extraEnv, []string{"TMPDIR=" + scratch, "PYTHONDONTWRITEBYTECODE=1"})
 		s.sandboxScratchDir = scratch
+		if machine == nil {
+			s.startScratchQuota(scratch, scratchQuotaBytes(os.Getenv))
+		}
 	}
 
 	s.startupToolOutputTokens = toolOutputTokensFor(s.model, s.nativeWebModelCatalog)
@@ -831,6 +839,9 @@ func (s *appServerSession) Send(prompt string, images []core.ImageAttachment, fi
 	}
 	// Each turn counts as use, so an active conversation's scratch is never expired.
 	s.prepareConversationScratch(time.Now())
+	if note := s.takeScratchQuotaNote(); note != "" {
+		prompt = note + prompt
+	}
 	if err := s.ensureThreadForSend(); err != nil {
 		return err
 	}
@@ -2987,7 +2998,12 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			case notif.Turn.Status == "interrupted" && s.endRequestedInterrupt(notif.Turn.ID):
 				s.reportDesktopActivity("turn_ended", false, "")
 				return
-			case notif.Turn.Status == "failed", notif.Turn.Status == "interrupted":
+			case notif.Turn.Status == "interrupted":
+				turnErr = s.takeScratchQuotaError()
+				if turnErr == nil {
+					turnErr = fmt.Errorf("codex app-server turn %s", notif.Turn.Status)
+				}
+			case notif.Turn.Status == "failed":
 				turnErr = fmt.Errorf("codex app-server turn %s", notif.Turn.Status)
 			}
 			s.completeTurn(notif.Turn.ID, turnErr)
