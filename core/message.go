@@ -376,6 +376,7 @@ type Event struct {
 	ToolName                 string                 // populated for EventToolUse, EventPermissionRequest
 	ToolInput                string                 // human-readable summary of tool input
 	ToolInputRaw             map[string]any         // raw tool input (for EventPermissionRequest, used in allow response)
+	ApprovalReason           string                 // EventPermissionRequest: why the Agent asks, in its own words; empty when it gave none
 	ToolResult               string                 // populated for EventToolResult
 	ToolStatus               string                 // optional status for EventToolResult (e.g. completed/failed)
 	ToolExitCode             *int                   // optional exit code for EventToolResult

@@ -470,6 +470,7 @@ type InteractionRequest struct {
 	Kind          InteractionKind        `json:"kind"`
 	ToolName      string                 `json:"tool_name,omitempty"`
 	InputPreview  string                 `json:"input_preview,omitempty"`
+	Reason        string                 `json:"reason,omitempty"` // approvals: the Agent's own explanation of why it asks
 	Questions     []UserQuestion         `json:"questions,omitempty"`
 	Options       []InteractionOption    `json:"options,omitempty"`
 	Form          *InteractionForm       `json:"form,omitempty"`

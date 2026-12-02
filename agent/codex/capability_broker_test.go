@@ -53,6 +53,30 @@ func invokeBroker(t *testing.T, b *capabilityBroker, input brokerRequest) *httpt
 	return w
 }
 
+// A desktop session addresses the socket itself; only a fenced cloud session
+// reaches it through Codex's proxy relay.
+func TestCapabilityBrokerProxyRelayOnlyForFencedSessions(t *testing.T) {
+	b, runtime := brokerFixture(t)
+	read := func() string {
+		data, err := os.ReadFile(b.session.taskRuntimeEnvFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	if !strings.Contains(read(), "export TOMAKO_CAPABILITY_PROXY='1'\n") {
+		t.Fatal("a fenced session lost its proxy relay")
+	}
+	b.direct = true
+	if _, err := b.writeRuntime(runtime); err != nil {
+		t.Fatal(err)
+	}
+	if data := read(); strings.Contains(data, "TOMAKO_CAPABILITY_PROXY") || !strings.Contains(data, "export TOMAKO_CAPABILITY_SOCKET=") ||
+		strings.Contains(data, runtime.DocumentCapabilityToken) {
+		t.Fatalf("desktop runtime file = %s", data)
+	}
+}
+
 func TestCapabilityBrokerKeepsCredentialsOutOfRuntimeFiles(t *testing.T) {
 	b, runtime := brokerFixture(t)
 	data, err := os.ReadFile(b.session.taskRuntimeEnvFile)

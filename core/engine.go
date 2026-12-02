@@ -6339,6 +6339,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Kind:          pending.InteractionKind,
 					ToolName:      event.ToolName,
 					InputPreview:  event.ToolInput,
+					Reason:        event.ApprovalReason,
 					Questions:     event.Questions,
 					Form:          event.Form,
 					UserAction:    event.UserAction,

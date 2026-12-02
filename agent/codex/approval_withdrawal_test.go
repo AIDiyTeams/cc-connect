@@ -154,3 +154,33 @@ func TestAppServerSession_ReportsARequestCodexWithdrew(t *testing.T) {
 		}
 	})
 }
+
+// The person decides on the Agent's own explanation; Codex sends it as the request's reason.
+// Without one the card falls back to the command alone, and a file change keeps its preview.
+func TestAppServerSession_ApprovalCarriesTheAgentsReason(t *testing.T) {
+	cases := []struct {
+		name, method, want string
+		params             map[string]any
+	}{
+		{"command with reason", "item/commandExecution/requestApproval", "需要安装制作 PPT 的组件，是否允许？",
+			map[string]any{"command": "pip install python-pptx", "cwd": "/work", "reason": "  需要安装制作 PPT 的组件，是否允许？ "}},
+		{"command without reason", "item/commandExecution/requestApproval", "",
+			map[string]any{"command": "curl -sI https://example.com", "cwd": "/work"}},
+		{"file change", "item/fileChange/requestApproval", "", map[string]any{"reason": "write notes"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s, _ := approvalTestSession(ctx)
+			s.handleServerRequest(serverRequestProbe(t, `0`, tc.method, tc.params))
+			event := <-s.events
+			if event.ApprovalReason != tc.want {
+				t.Fatalf("reason = %q, want %q", event.ApprovalReason, tc.want)
+			}
+			if tc.method == "item/fileChange/requestApproval" && event.ToolInput != "write notes" {
+				t.Fatalf("a file change keeps its preview: %q", event.ToolInput)
+			}
+		})
+	}
+}

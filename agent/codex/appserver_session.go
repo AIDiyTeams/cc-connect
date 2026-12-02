@@ -166,6 +166,7 @@ type appServerSession struct {
 	modelProvider      string
 	extraEnv           []string
 	codexHome          string
+	workingMemory      bool // an account home on a desktop machine: Codex's memories are on
 
 	events chan core.Event
 
@@ -309,6 +310,7 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 		pendingApprovals:             make(map[string]chan core.PermissionResult),
 		resumeID:                     resumeID,
 		developerInstructionsManaged: resumeID != "" && resumeID != core.ContinueSession,
+		workingMemory:                machine.usesAccountHome(codexHome),
 	}
 	s.alive.Store(true)
 	// Bind a stable, initially empty authority file before the first start or
@@ -334,6 +336,17 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 			removeTaskRuntimeEnv(s.taskRuntimeEnvFile)
 			cancel()
 			return nil, err
+		}
+	}
+	if machine != nil && !brokerRequired {
+		// See desktop_channel.go. Without the channel the session keeps its
+		// previous behavior: platform tools escalate to an approval card.
+		if broker, err := newCapabilityBroker(s); err != nil {
+			slog.Warn("codex: desktop Tomako channel unavailable", "error", err)
+		} else {
+			broker.direct = true
+			s.capabilityBroker = broker
+			s.securityStartupArgs = desktopChannelStartupArgs(broker.socket)
 		}
 	}
 
@@ -470,6 +483,9 @@ func (s *appServerSession) startupArgs() []string {
 		// Bundled system skills put this brand's CODEX_HOME path into the
 		// leading developer message; see prompt_cache.go.
 		args = append(args, "-c", "skills.bundled.enabled=false")
+	}
+	if s.workingMemory {
+		args = append(args, memoryArgs()...)
 	}
 	args = append(args, s.securityStartupArgs...)
 	return args
@@ -743,6 +759,11 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 		if sandbox != "" {
 			params["sandbox"] = sandbox
 		}
+	}
+	if s.permissionsProfile == "" && s.capabilityBroker != nil {
+		// The desktop channel exists only in a session that starts in workspace
+		// mode (desktop_channel.go); every turn then applies the person's mode.
+		params["sandbox"] = "workspace-write"
 	}
 	if len(s.localProjectDirs) > 0 && params["sandbox"] == "workspace-write" {
 		roots := append([]string(nil), s.localProjectDirs...)
@@ -1159,7 +1180,11 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 		if dir, err := resolveWorkingDir(s.localMachine, s.localProjectDirs, s.runtime.WorkingDir, s.workDir); err == nil && dir != s.workDir {
 			workingDir = dir
 		}
-		local = localMachineInstructions(s.localMachine, s.localProjectDirs, workingDir, s.workDir)
+		records := ""
+		if s.codexHome != "" {
+			records = filepath.Join(s.codexHome, "sessions")
+		}
+		local = localMachineInstructions(s.localMachine, s.localProjectDirs, workingDir, s.workDir, records)
 	}
 	// A desktop machine always describes itself, even on turns where the
 	// application sends no policy of its own.
@@ -1471,10 +1496,13 @@ func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method s
 		return
 	}
 
-	toolName, toolInput := method, appServerJSON(params)
+	toolName, toolInput, approvalReason := method, appServerJSON(params), ""
 	switch method {
 	case "item/commandExecution/requestApproval":
 		toolName = "Bash"
+		// The Agent's own explanation (its escalation justification) is what the person can judge;
+		// the command and folder below stay available for whoever wants the exact detail.
+		approvalReason, _ = params["reason"].(string)
 		if cmd, _ := params["command"].(string); cmd != "" {
 			toolInput = cmd
 			if cwd, _ := params["cwd"].(string); cwd != "" {
@@ -1495,11 +1523,12 @@ func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method s
 
 	s.flushPendingAsThinking()
 	s.emit(core.Event{
-		Type:         core.EventPermissionRequest,
-		RequestID:    requestID,
-		ToolName:     toolName,
-		ToolInput:    toolInput,
-		ToolInputRaw: params,
+		Type:           core.EventPermissionRequest,
+		RequestID:      requestID,
+		ToolName:       toolName,
+		ToolInput:      toolInput,
+		ToolInputRaw:   params,
+		ApprovalReason: strings.TrimSpace(approvalReason),
 	})
 
 	go func() {

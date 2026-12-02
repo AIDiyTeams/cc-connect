@@ -35,6 +35,9 @@ type capabilityBroker struct {
 	server   *http.Server
 	client   *http.Client
 	revision string // protected by session.runtimeMu
+	// direct: commands connect to the socket itself (a desktop session, see
+	// desktop_channel.go) instead of through Codex's proxy relay.
+	direct bool
 }
 
 type brokerRequest struct {
@@ -107,7 +110,9 @@ func (b *capabilityBroker) writeRuntime(runtime core.SessionRuntime) (string, er
 	}
 	content += "\nexport TOMAKO_CAPABILITY_SOCKET=" + shellSingleQuote(b.socket)
 	content += "\nexport TOMAKO_CAPABILITY_REVISION=" + shellSingleQuote(revision) + "\n"
-	content += "export TOMAKO_CAPABILITY_PROXY='1'\n"
+	if !b.direct {
+		content += "export TOMAKO_CAPABILITY_PROXY='1'\n"
+	}
 	path, err := writeTaskRuntimeEnv(b.session.taskRuntimeEnvFile, content)
 	if err == nil {
 		b.revision = revision
