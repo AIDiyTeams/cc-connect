@@ -3652,33 +3652,54 @@ func newInteractionID() string {
 	return fmt.Sprintf("interaction-%d", time.Now().UnixNano())
 }
 
+// awaitOutcome is how a wait on the user's answer ended.
+type awaitOutcome int
+
+const (
+	answerDelivered  awaitOutcome = iota // the user answered; the turn continues with it
+	turnReleased                         // nobody answered in time; the caller ends the turn
+	requestWithdrawn                     // the agent no longer waits on this request; the turn goes on
+)
+
 // awaitAnswer blocks until the paused turn is answered. A structured question
-// left unanswered past pausedTurnRelease releases the turn instead and reports
-// true; the caller then ends the turn so its Agent process can exit, while the
-// control plane keeps the question answerable and continues on its answer.
-func (e *Engine) awaitAnswer(state *interactiveState, pending *pendingPermission, releasable bool) bool {
-	if !releasable || e.pausedTurnRelease <= 0 {
-		<-pending.Resolved
-		return false
+// left unanswered past pausedTurnRelease releases the turn instead; the caller
+// then ends the turn so its Agent process can exit, while the control plane
+// keeps the question answerable and continues on its answer. A request the
+// agent itself gave up (its turn ended or was interrupted) is reported as
+// withdrawn so the event loop is not held by a card nothing waits on.
+func (e *Engine) awaitAnswer(state *interactiveState, pending *pendingPermission, releasable bool) awaitOutcome {
+	var withdrawn <-chan struct{}
+	if notifier, ok := state.agentSession.(PermissionWithdrawalNotifier); ok {
+		withdrawn = notifier.PermissionWithdrawn(pending.RequestID)
 	}
-	timer := time.NewTimer(e.pausedTurnRelease)
-	defer timer.Stop()
+	var release <-chan time.Time
+	if releasable && e.pausedTurnRelease > 0 {
+		timer := time.NewTimer(e.pausedTurnRelease)
+		defer timer.Stop()
+		release = timer.C
+	}
+	outcome := turnReleased
 	select {
 	case <-pending.Resolved:
-		return false
-	case <-timer.C:
+		return answerDelivered
+	case <-release:
+	case <-withdrawn:
+		outcome = requestWithdrawn
 	}
-	if !pending.claim() {
-		// The answer won the race; it is being delivered to this turn.
-		<-pending.Resolved
-		return false
+	for !pending.claim() {
+		// An answer holds the claim: it either reaches this turn or is refused and lets go.
+		select {
+		case <-pending.Resolved:
+			return answerDelivered
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 	state.mu.Lock()
 	if state.pending == pending {
 		state.pending = nil
 	}
 	state.mu.Unlock()
-	return true
+	return outcome
 }
 
 // RespondInteraction resolves the structured interaction currently waiting on
@@ -6350,7 +6371,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				idleTimer.Stop()
 			}
 
-			if e.awaitAnswer(state, pending, structuredSent) {
+			// An approval cannot be continued by a later turn the way a question can, so
+			// it is held until the user answers, stops the turn, or the session closes.
+			outcome := e.awaitAnswer(state, pending, structuredSent && isAskQuestion)
+			if outcome == requestWithdrawn {
+				slog.Info("permission request withdrawn by the agent",
+					"request_id", event.RequestID, "interaction_id", pending.InteractionID)
+				// The card is told at once, so nobody answers a request nothing waits on.
+				e.reportInteractionResponseStatus(p, replyCtx, pending.InteractionID, "withdrawn", "INTERACTION_WITHDRAWN")
+				if idleTimer != nil {
+					idleTimer.Reset(e.eventIdleTimeout)
+				}
+				continue
+			}
+			if outcome == turnReleased {
 				slog.Info("paused turn released without an answer",
 					"session_key", sessionKey, "interaction_id", pending.InteractionID, "after", e.pausedTurnRelease)
 				sp.discard()
