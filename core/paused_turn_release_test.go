@@ -28,7 +28,7 @@ func TestAnUnansweredStructuredQuestionReleasesItsTurn(t *testing.T) {
 	e.interactiveStates["test:chat:user1"] = state
 	e.interactiveMu.Unlock()
 
-	if !e.awaitAnswer(state, pending, true) {
+	if e.awaitAnswer(state, pending, true) != turnReleased {
 		t.Fatal("an unanswered question must release its turn after the limit")
 	}
 	if state.pending != nil {
@@ -55,7 +55,7 @@ func TestAnAnswerThatArrivesFirstKeepsTheTurn(t *testing.T) {
 	if err := e.RespondInteraction("test:chat:user1", "interaction-paused", "", map[string][]string{"audience": {"Developers"}}); err != nil {
 		t.Fatalf("RespondInteraction() error = %v", err)
 	}
-	if e.awaitAnswer(state, pending, true) {
+	if e.awaitAnswer(state, pending, true) != answerDelivered {
 		t.Fatal("an answered turn must resume, not be released")
 	}
 	if session.calls != 1 {
@@ -72,7 +72,7 @@ func TestAClaimedAnswerWinsARaceWithTheRelease(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 		pending.resolve()
 	}()
-	if e.awaitAnswer(state, pending, true) {
+	if e.awaitAnswer(state, pending, true) != answerDelivered {
 		t.Fatal("a turn whose answer is in flight must not be released")
 	}
 }
@@ -86,7 +86,7 @@ func TestOnlyStructuredQuestionsAreReleased(t *testing.T) {
 		pending.resolve()
 	}()
 	start := time.Now()
-	if e.awaitAnswer(state, pending, false) {
+	if e.awaitAnswer(state, pending, false) != answerDelivered {
 		t.Fatal("a chat-platform prompt has no control plane to continue it and must keep waiting")
 	}
 	if time.Since(start) < 50*time.Millisecond {
@@ -98,7 +98,7 @@ func TestOnlyStructuredQuestionsAreReleased(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 		pending.resolve()
 	}()
-	if e.awaitAnswer(state, pending, true) {
+	if e.awaitAnswer(state, pending, true) != answerDelivered {
 		t.Fatal("a zero release limit keeps the turn until answered")
 	}
 }

@@ -190,6 +190,7 @@ type appServerSession struct {
 
 	approvalsMu      sync.Mutex
 	pendingApprovals map[string]chan core.PermissionResult
+	approvalsGone    map[string]chan struct{}    // closed when a pending approval is withdrawn; see approval_withdrawal.go
 	detachedHelp     map[string]browserHelpShown // browser help cards shown without pausing the turn, by request id
 
 	threadID atomic.Value
@@ -1323,6 +1324,7 @@ func (s *appServerSession) RespondPermission(requestID string, result core.Permi
 	case ch <- result:
 	default:
 	}
+	s.forgetApprovalWithdrawal(requestID)
 	return nil
 }
 
@@ -1393,14 +1395,12 @@ func (s *appServerSession) handleMcpElicitation(rawID json.RawMessage, paramsRaw
 		ToolInput: toolInput, ToolInputRaw: map[string]any{"server": params.ServerName}})
 
 	go func() {
-		timer := time.NewTimer(5 * time.Minute)
-		defer timer.Stop()
+		// The card stays answerable for as long as the user takes: a private
+		// time limit here declined on their behalf while the card still showed.
 		var result core.PermissionResult
 		select {
 		case result = <-ch:
 		case <-s.ctx.Done():
-			result = core.PermissionResult{Behavior: "deny"}
-		case <-timer.C:
 			result = core.PermissionResult{Behavior: "deny"}
 		}
 		s.approvalsMu.Lock()
@@ -1512,14 +1512,12 @@ func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method s
 	})
 
 	go func() {
-		timer := time.NewTimer(5 * time.Minute)
-		defer timer.Stop()
+		// The card stays answerable for as long as the user takes: a private
+		// time limit here declined on their behalf while the card still showed.
 		var result core.PermissionResult
 		select {
 		case result = <-ch:
 		case <-s.ctx.Done():
-			result = core.PermissionResult{Behavior: "deny"}
-		case <-timer.C:
 			result = core.PermissionResult{Behavior: "deny"}
 		}
 		s.approvalsMu.Lock()
@@ -1559,14 +1557,12 @@ func (s *appServerSession) handlePermissionsApproval(rawID json.RawMessage, para
 	})
 
 	go func() {
-		timer := time.NewTimer(5 * time.Minute)
-		defer timer.Stop()
+		// The card stays answerable for as long as the user takes: a private
+		// time limit here declined on their behalf while the card still showed.
 		var result core.PermissionResult
 		select {
 		case result = <-ch:
 		case <-s.ctx.Done():
-			result = core.PermissionResult{Behavior: "deny"}
-		case <-timer.C:
 			result = core.PermissionResult{Behavior: "deny"}
 		}
 		s.approvalsMu.Lock()
@@ -2788,6 +2784,7 @@ func (s *appServerSession) rejectPendingApprovals(err error) {
 	defer s.approvalsMu.Unlock()
 	for id, ch := range s.pendingApprovals {
 		delete(s.pendingApprovals, id)
+		s.markApprovalWithdrawnLocked(id)
 		select {
 		case ch <- core.PermissionResult{Behavior: "deny"}:
 		default:
@@ -3144,6 +3141,9 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 				s.emit(core.Event{Type: core.EventPlanUpdate, ProgressTasks: tasks})
 			}
 		}
+
+	case "serverRequest/resolved":
+		s.handleServerRequestResolved(paramsRaw)
 
 	case "thread/status/changed":
 		// Idle describes thread activity, not success. Only turn/completed

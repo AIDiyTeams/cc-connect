@@ -31,6 +31,14 @@ type TurnLivenessReporter interface {
 	ReportTurnAlive(ctx context.Context, replyCtx any) error
 }
 
+// PermissionWithdrawalNotifier is an optional AgentSession capability. The
+// returned channel closes when the request can no longer be answered because the
+// agent stopped waiting on it (its turn ended, was interrupted, or the process
+// exited), so a card for it is retired instead of failing whoever answers late.
+type PermissionWithdrawalNotifier interface {
+	PermissionWithdrawn(requestID string) <-chan struct{}
+}
+
 type AgentTraceEvent struct {
 	PublicActivity *PublicActivity
 	TraceID        string
