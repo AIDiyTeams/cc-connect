@@ -181,6 +181,10 @@ func (b *capabilityBroker) serve(w http.ResponseWriter, r *http.Request) {
 		b.serveWebSearch(w, r)
 		return
 	}
+	if r.Method == http.MethodPost && r.URL.RequestURI() == "/v1/visual-convert" && b.direct {
+		b.serveVisualConvert(w, r)
+		return
+	}
 	if r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/portal" {
 		brokerReject(w, http.StatusNotFound)
 		return
@@ -487,4 +491,76 @@ func (b *capabilityBroker) serveXSearch(w http.ResponseWriter, r *http.Request) 
 	receipt["model"] = "x-search"
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(receipt)
+}
+
+const visualConvertTimeout = 120 * time.Second
+
+// serveVisualConvert lays a desktop session's canvas pages out outside the
+// sandbox. macOS's sandbox stops every Chromium at launch, so the bridge runs the
+// same converter (visual-convert-host.mjs in the shipped tools) with the
+// person's own Chrome, its own sandbox on and JavaScript off. The request
+// carries only the converter's input: no executable, script, file or URL to
+// open. Cloud sessions convert inside their own sandbox and never reach this.
+func (b *capabilityBroker) serveVisualConvert(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Revision string          `json:"revision"`
+		Input    json.RawMessage `json:"input"`
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
+	d.DisallowUnknownFields()
+	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || len(input.Input) == 0 || input.Input[0] != '{' {
+		brokerReject(w, http.StatusBadRequest)
+		return
+	}
+	b.session.runtimeMu.RLock()
+	revision, alive := b.revision, b.session.alive.Load()
+	b.session.runtimeMu.RUnlock()
+	if !alive || revision == "" || input.Revision != revision {
+		brokerReject(w, http.StatusForbidden)
+		return
+	}
+	script := b.session.toolScript("visual-convert-host.mjs")
+	if script == "" {
+		brokerReject(w, http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), visualConvertTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, toolNode(), script)
+	cmd.Dir = filepath.Dir(script)
+	for _, entry := range core.MergeEnv(os.Environ(), b.session.extraEnv) {
+		name, _, _ := strings.Cut(entry, "=")
+		if name == "PATH" || name == "HOME" || name == "LANG" || name == "TZ" || name == "TMPDIR" || name == "TOMAKO_VISUAL_ASSETS_DIR" {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	encoded, _ := json.Marshal(map[string]json.RawMessage{"input": input.Input})
+	cmd.Stdin = bytes.NewReader(encoded)
+	cmd.WaitDelay = 2 * time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		brokerReject(w, http.StatusGatewayTimeout)
+		return
+	}
+	if err != nil {
+		// The converter's own words (a page it cannot lay out, Chrome missing) are what the Agent acts on.
+		message := strings.TrimSpace(stderr.String())
+		if message == "" || len(message) > 2000 {
+			brokerReject(w, http.StatusBadGateway)
+			return
+		}
+		body, _ := json.Marshal(map[string]string{"code": "VISUAL_CONVERT_FAILED", "message": message})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write(body)
+		return
+	}
+	if stdout.Len() > brokerMaxBody || !json.Valid(stdout.Bytes()) {
+		brokerReject(w, http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(stdout.Bytes())
 }

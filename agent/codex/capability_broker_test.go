@@ -709,3 +709,43 @@ func TestBrokerRejectionSaysWhatKindOfFailureItWas(t *testing.T) {
 		}
 	}
 }
+
+func TestCapabilityBrokerVisualConvertOnlyForDesktopSessions(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node required")
+	}
+	b, _ := brokerFixture(t)
+	dir := t.TempDir()
+	b.session.extraEnv = []string{"SKILLS_OL_DIR=" + dir, "TOMAKO_VISUAL_ASSETS_DIR=/app/assets", "OPENAI_API_KEY=synthetic-trusted-key"}
+	script := `let raw=""; for await(const part of process.stdin) raw+=part; const {input}=JSON.parse(raw);
+if (process.env.OPENAI_API_KEY || process.env.TOMAKO_VISUAL_ASSETS_DIR!=="/app/assets" || process.argv.length!==2) process.exit(3);
+if (input.title==="fail") { process.stderr.write("Google Chrome was not found on this Mac"); process.exit(1); }
+process.stdout.write(JSON.stringify({content:{format:"tomako-visual",title:input.title,pages:[]},diagnostics:[],elapsedMs:1}));`
+	if err := os.WriteFile(filepath.Join(dir, "visual-convert-host.mjs"), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	call := func(body map[string]any) *httptest.ResponseRecorder {
+		data, _ := json.Marshal(body)
+		w := httptest.NewRecorder()
+		b.serve(w, httptest.NewRequest("POST", "/v1/visual-convert", bytes.NewReader(data)))
+		return w
+	}
+	deck := map[string]any{"revision": b.revision, "input": map[string]any{"title": "Deck", "pages": []any{}}}
+	if w := call(deck); w.Code != 404 {
+		t.Fatalf("a cloud session must convert inside its own sandbox, got %d", w.Code)
+	}
+	b.direct = true
+	if w := call(deck); w.Code != 200 || !strings.Contains(w.Body.String(), `"title":"Deck"`) {
+		t.Fatalf("desktop conversion failed: %d %s", w.Code, w.Body.String())
+	}
+	failing := map[string]any{"revision": b.revision, "input": map[string]any{"title": "fail"}}
+	if w := call(failing); w.Code != 422 || !strings.Contains(w.Body.String(), "Google Chrome was not found") {
+		t.Fatalf("the converter's reason must reach the Agent: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(map[string]any{"revision": b.revision, "input": deck["input"], "executablePath": "/bin/sh"}); w.Code != 400 {
+		t.Fatal("the caller can only send converter input")
+	}
+	if w := call(map[string]any{"revision": "revoked", "input": deck["input"]}); w.Code != 403 {
+		t.Fatal("a revoked turn can convert")
+	}
+}
