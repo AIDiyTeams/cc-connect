@@ -166,6 +166,7 @@ type appServerSession struct {
 	modelProvider      string
 	extraEnv           []string
 	codexHome          string
+	workingMemory      bool // an account home on a desktop machine: Codex's memories are on
 
 	events chan core.Event
 
@@ -308,6 +309,7 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 		pendingApprovals:             make(map[string]chan core.PermissionResult),
 		resumeID:                     resumeID,
 		developerInstructionsManaged: resumeID != "" && resumeID != core.ContinueSession,
+		workingMemory:                machine.usesAccountHome(codexHome),
 	}
 	s.alive.Store(true)
 	// Bind a stable, initially empty authority file before the first start or
@@ -469,6 +471,9 @@ func (s *appServerSession) startupArgs() []string {
 		// Bundled system skills put this brand's CODEX_HOME path into the
 		// leading developer message; see prompt_cache.go.
 		args = append(args, "-c", "skills.bundled.enabled=false")
+	}
+	if s.workingMemory {
+		args = append(args, memoryArgs()...)
 	}
 	args = append(args, s.securityStartupArgs...)
 	return args
@@ -1158,7 +1163,11 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 		if dir, err := resolveWorkingDir(s.localMachine, s.localProjectDirs, s.runtime.WorkingDir, s.workDir); err == nil && dir != s.workDir {
 			workingDir = dir
 		}
-		local = localMachineInstructions(s.localMachine, s.localProjectDirs, workingDir, s.workDir)
+		records := ""
+		if s.codexHome != "" {
+			records = filepath.Join(s.codexHome, "sessions")
+		}
+		local = localMachineInstructions(s.localMachine, s.localProjectDirs, workingDir, s.workDir, records)
 	}
 	// A desktop machine always describes itself, even on turns where the
 	// application sends no policy of its own.

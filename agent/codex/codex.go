@@ -476,6 +476,18 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 	if codexHome == "" && filepath.IsAbs(workDir) {
 		codexHome = filepath.Join(workDir, ".codex")
 	}
+	// On a person's own computer every product of an account shares one Codex
+	// home, so earlier conversations and working memory are in one place.
+	if home := localMachine.accountCodexHome(runtime.UserID); home != "" && permissionsProfile == "" {
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			slog.Warn("codex: the account's Codex home is unavailable; using the brand home", "error", err)
+		} else {
+			if err := adoptThread(home, codexHome, sessionID); err != nil {
+				slog.Warn("codex: failed to carry a conversation into the account's Codex home", "error", err)
+			}
+			codexHome = home
+		}
+	}
 	// Inherit global config.toml + auth.json into per-user codex_home so the
 	// host's provider/cc-switch configuration is available without re-declaring
 	// providers in every cc-connect project. ensureCodexProviderConfig below

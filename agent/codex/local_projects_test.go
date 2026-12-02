@@ -53,8 +53,12 @@ func TestLocalProjectsReachThreadAndInstructions(t *testing.T) {
 	if params["sandbox"] != "workspace-write" || params["approvalPolicy"] != "on-request" {
 		t.Fatalf("workspace mode = %v/%v", params["sandbox"], params["approvalPolicy"])
 	}
-	if got := localMachineInstructions(nil, []string{dir}, "", ""); !strings.Contains(got, dir) {
+	got := localMachineInstructions(nil, []string{dir}, "", "", "")
+	if !strings.Contains(got, dir) {
 		t.Fatalf("instructions do not name the folder: %q", got)
+	}
+	if !strings.Contains(got, "is stopped when that command returns") {
+		t.Fatalf("instructions do not say how a server keeps running: %q", got)
 	}
 }
 
@@ -64,7 +68,7 @@ func TestDesktopAgentKnowsItsComputer(t *testing.T) {
 	machine := parseLocalMachine(map[string]any{
 		"local_machine_name": "MacBook-Pro", "local_machine_system": "macOS 15.6", "local_computer_control": true,
 	})
-	got := localMachineInstructions(machine, nil, "", "")
+	got := localMachineInstructions(machine, nil, "", "", "")
 	for _, want := range []string{"\"MacBook-Pro\"", "macOS 15.6", "not on a Tomako server", "本机 → 添加项目文件夹", "tomako_desktop_computer", "app_inspect", "app_set_value", "Screen Recording"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("desktop instructions lack %q:\n%s", want, got)
@@ -78,10 +82,10 @@ func TestDesktopAgentKnowsItsComputer(t *testing.T) {
 		t.Fatalf("turn instructions do not carry the computer: %v", block)
 	}
 
-	if parseLocalMachine(map[string]any{}) != nil || localMachineInstructions(nil, nil, "", "") != "" {
+	if parseLocalMachine(map[string]any{}) != nil || localMachineInstructions(nil, nil, "", "", "") != "" {
 		t.Fatal("a cloud host must not be described as the user's computer")
 	}
-	noControl := localMachineInstructions(parseLocalMachine(map[string]any{"local_machine_name": "Mac"}), nil, "", "")
+	noControl := localMachineInstructions(parseLocalMachine(map[string]any{"local_machine_name": "Mac"}), nil, "", "", "")
 	if strings.Contains(noControl, "tomako_desktop_computer") {
 		t.Fatal("computer control promised without the tools")
 	}
@@ -309,3 +313,59 @@ func TestDesktopBrandHomesLinkThePersonsCodexAssets(t *testing.T) {
 	}
 }
 
+func TestAccountSharesOneCodexHomeAcrossProducts(t *testing.T) {
+	state := t.TempDir()
+	machine := parseLocalMachine(map[string]any{"local_machine_name": "Mac", "local_permission_file": filepath.Join(state, "folders.json")})
+	if got := machine.accountCodexHome("42"); got != filepath.Join(state, "accounts", "42") {
+		t.Fatalf("account home = %q", got)
+	}
+	// No account, an unsafe name, an app without a state file, or a cloud host: the brand home stays.
+	for _, id := range []string{"", "../42", "a/b", "."} {
+		if got := machine.accountCodexHome(id); got != "" {
+			t.Fatalf("account %q got a home: %q", id, got)
+		}
+	}
+	if parseLocalMachine(map[string]any{"local_machine_name": "Mac"}).accountCodexHome("42") != "" ||
+		(*localMachine)(nil).accountCodexHome("42") != "" {
+		t.Fatal("a home was derived without the app's state directory")
+	}
+
+	// A conversation begun under a brand home continues from the account home.
+	brand, account := t.TempDir(), machine.accountCodexHome("42")
+	const thread = "01a232be-3f79-75c2-96e2-909e14d7fcce"
+	record := filepath.Join(brand, "sessions", "2026", "12", "02", "rollout-2026-12-02T01-54-18-"+thread+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(record), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(record, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // repeating it changes nothing
+		if err := adoptThread(account, brand, thread); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := findSessionFile(thread, account); got != filepath.Join(account, "sessions", "2026", "12", "02", filepath.Base(record)) {
+		t.Fatalf("adopted record = %q", got)
+	}
+	if findSessionFile(thread, brand) != record {
+		t.Fatal("the brand home lost its record")
+	}
+	if err := adoptThread(account, brand, "01a232be-0000-0000-0000-000000000000"); err != nil {
+		t.Fatalf("an unknown conversation is not an error: %v", err)
+	}
+
+	if !machine.usesAccountHome(account) || machine.usesAccountHome(brand) || (*localMachine)(nil).usesAccountHome(account) {
+		t.Fatal("working memory must be on exactly in account homes")
+	}
+	on := (&appServerSession{workingMemory: true}).startupArgs()
+	if !strings.Contains(strings.Join(on, " "), "features.memories=true") ||
+		strings.Contains(strings.Join((&appServerSession{}).startupArgs(), " "), "features.memories") {
+		t.Fatalf("memory flags = %v", on)
+	}
+
+	got := localMachineInstructions(machine, nil, "", "", filepath.Join(account, "sessions"))
+	if !strings.Contains(got, filepath.Join(account, "sessions")) || !strings.Contains(got, "before asking") {
+		t.Fatalf("instructions do not point at earlier conversations: %q", got)
+	}
+}
