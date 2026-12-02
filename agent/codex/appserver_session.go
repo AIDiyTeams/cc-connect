@@ -338,6 +338,17 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 			return nil, err
 		}
 	}
+	if machine != nil && !brokerRequired {
+		// See desktop_channel.go. Without the channel the session keeps its
+		// previous behavior: platform tools escalate to an approval card.
+		if broker, err := newCapabilityBroker(s); err != nil {
+			slog.Warn("codex: desktop Tomako channel unavailable", "error", err)
+		} else {
+			broker.direct = true
+			s.capabilityBroker = broker
+			s.securityStartupArgs = desktopChannelStartupArgs(broker.socket)
+		}
+	}
 
 	if len(startupRuntime) > 0 {
 		runtime := startupRuntime[0]
@@ -748,6 +759,11 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 		if sandbox != "" {
 			params["sandbox"] = sandbox
 		}
+	}
+	if s.permissionsProfile == "" && s.capabilityBroker != nil {
+		// The desktop channel exists only in a session that starts in workspace
+		// mode (desktop_channel.go); every turn then applies the person's mode.
+		params["sandbox"] = "workspace-write"
 	}
 	if len(s.localProjectDirs) > 0 && params["sandbox"] == "workspace-write" {
 		roots := append([]string(nil), s.localProjectDirs...)

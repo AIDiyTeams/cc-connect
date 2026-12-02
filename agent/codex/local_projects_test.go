@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -226,6 +227,49 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 	if !strings.Contains(args, "-c mcp_optional_startup_grace_ms=4000") {
 		t.Fatalf("desktop brand app-server lost its MCP startup grace: %s", args)
 	}
+	// Without a trusted Portal origin there is no Tomako channel: the session
+	// keeps the previous sandbox, with no proxy and no forced start mode.
+	if strings.Contains(args, "network_proxy") || strings.Contains(args, "network_access") || session.(*appServerSession).capabilityBroker != nil {
+		t.Fatalf("a desktop session without a trusted origin got a channel: %s", args)
+	}
+
+	t.Setenv("SKILL_RESULT_API_URL", "https://test.tomako.ai")
+	t.Setenv("TMPDIR", "/tmp")
+	channel, err := got.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer channel.Close()
+	s := channel.(*appServerSession)
+	args = strings.Join(s.cmd.Args, " ")
+	socket, _ := json.Marshal(filepath.Join(mustEvalSymlinks(t, filepath.Dir(s.capabilityBroker.socket)), "cap.sock"))
+	if s.capabilityBroker == nil || !s.capabilityBroker.direct ||
+		!strings.Contains(args, "-c sandbox_workspace_write.network_access=true") ||
+		!strings.Contains(args, `unix_sockets = { `+string(socket)+` = "allow" }`) || strings.Contains(args, "domains") {
+		t.Fatalf("desktop Tomako channel = %s", args)
+	}
+	// A conversation that starts in read-only still opens in workspace mode, so
+	// Codex builds the proxy; its turns keep the person's read-only policy.
+	file := filepath.Join(t.TempDir(), "mode.json")
+	if err := os.WriteFile(file, []byte(`{"permissionMode":"read-only"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.localMachine = &localMachine{Name: "Mac", PermissionFile: file}
+	if got := s.threadRequestParams()["sandbox"]; got != "workspace-write" {
+		t.Fatalf("thread sandbox = %v", got)
+	}
+	if policy, _ := s.turnStartParams("t", nil)["sandboxPolicy"].(map[string]any); policy["type"] != "readOnly" || policy["networkAccess"] != false {
+		t.Fatalf("turn sandbox = %v", policy)
+	}
+}
+
+func mustEvalSymlinks(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
 }
 
 // The three Codex permission modes, read from the desktop app on every turn.
