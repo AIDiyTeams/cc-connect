@@ -783,7 +783,7 @@ func (s *appServerSession) applyThreadRuntimeState(workDir, model string, effort
 		s.model = m
 	}
 	if forced := strings.TrimSpace(s.runtime.ReasoningEffort); forced != "" {
-		s.effort = normalizeRuntimeReasoningEffort(forced)
+		s.effort = normalizeRuntimeReasoningEffort(competitorDiscoveryEffort(s.runtime.Scene, forced))
 	} else {
 		s.effort = normalizeRuntimeReasoningEffort(stringValue(effort))
 	}
@@ -1010,7 +1010,7 @@ func (s *appServerSession) SetSessionRuntime(runtime core.SessionRuntime) error 
 		s.model = model
 	}
 	if effort := strings.TrimSpace(runtime.ReasoningEffort); effort != "" {
-		s.effort = normalizeRuntimeReasoningEffort(effort)
+		s.effort = normalizeRuntimeReasoningEffort(competitorDiscoveryEffort(runtime.Scene, effort))
 	}
 	s.webSearch = normalizeWebSearch(runtime.WebSearch)
 	reasoningCapabilityChanged := previousReasoningCapability != needsReasoningCapability(s.model, s.effort)
