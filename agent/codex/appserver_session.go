@@ -267,8 +267,9 @@ type appServerSession struct {
 	ownHomeRules string
 	// claudePlan is Anthropic's claude when the conversation runs on the
 	// person's Claude plan; binary is then this bridge (claude_plan.go).
-	claudePlan    string
-	claudePlanOwn bool
+	claudePlan       string
+	claudePlanOwn    bool
+	claudePlanLimits string // where the adapter keeps the plan's usage readings
 	// planInstructions: what the conversation shows of the application's
 	// instructions on a subscription (subscription_instructions.go).
 	planInstructions subscriptionInstructions
@@ -343,7 +344,7 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 		}
 		s.binary = strings.TrimSpace(machine.SubscriptionCodex)
 		if claudePlan {
-			if err := s.useClaudePlan(machine); err != nil {
+			if err := s.useClaudePlan(machine, startupRuntime[0].UserID); err != nil {
 				cancel()
 				return nil, err
 			}

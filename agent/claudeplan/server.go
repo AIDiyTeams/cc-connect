@@ -51,6 +51,7 @@ type options struct {
 	own    bool
 	mcp    map[string]map[string]any // from `-c mcp_servers.<name>.<key>=<toml>`
 	model  string
+	limits string // file the plan's latest usage readings go to (limits.go)
 }
 
 // Serve runs the adapter on stdin/stdout until stdin closes.
@@ -75,6 +76,11 @@ func parseArgs(args []string) (options, error) {
 			}
 		case "--own":
 			opts.own = true
+		case "--limits":
+			if i+1 < len(args) {
+				i++
+				opts.limits = args[i]
+			}
 		case "-c":
 			if i+1 < len(args) {
 				i++

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"time"
 )
 
 // readClaude turns claude's stream-json output into app-server notifications
@@ -28,6 +29,9 @@ func (s *server) readClaude(out io.Reader) {
 			s.onResult(msg)
 		case "control_request":
 			go s.onControlRequest(msg)
+		case "rate_limit_event":
+			info, _ := msg["rate_limit_info"].(map[string]any)
+			noteRateLimit(s.opts.limits, info, time.Now())
 		}
 	}
 }

@@ -73,6 +73,10 @@ func TestClaudePlanSessionStartsTheBridgeAdapter(t *testing.T) {
 	if got := s.claudePlanArgs([]string{"app-server"}); !reflect.DeepEqual(got, []string{"claude-app-server", "--claude", "/Users/me/claude", "--own"}) {
 		t.Fatalf("own args = %q", got)
 	}
+	s.claudePlanLimits = "/m/subscription/claude/42.limits.json"
+	if got := s.claudePlanArgs([]string{"app-server"}); !reflect.DeepEqual(got, []string{"claude-app-server", "--claude", "/Users/me/claude", "--own", "--limits", "/m/subscription/claude/42.limits.json"}) {
+		t.Fatalf("limits args = %q", got)
+	}
 	codex := &appServerSession{}
 	if got := codex.claudePlanArgs([]string{"app-server"}); !reflect.DeepEqual(got, []string{"app-server"}) {
 		t.Fatalf("a Codex session's args changed: %q", got)
@@ -84,5 +88,22 @@ func TestClaudePlanMachineOptionsRoundTrip(t *testing.T) {
 		"local_subscription_claude": "/app/claude"})
 	if m.UserClaudeHome != "/Users/me/.claude" || m.SubscriptionClaude != "/app/claude" {
 		t.Fatalf("machine = %+v", m)
+	}
+}
+
+func TestClaudePlanKeepsUsageBesideTomakosSignInChoiceEvenOnTheOwnSignIn(t *testing.T) {
+	m, dir := subscriptionMachine(t)
+	m.SubscriptionClaude = "/app/claude"
+	m.UserClaudeHome = filepath.Join(dir, "dot-claude")
+	s := &appServerSession{codexHome: m.UserClaudeHome}
+	if err := s.useClaudePlan(m, "42"); err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(dir, "subscription", "claude", "42") + ".limits.json"; s.claudePlanLimits != want || !s.claudePlanOwn {
+		t.Fatalf("limits = %q (own %v), want %q", s.claudePlanLimits, s.claudePlanOwn, want)
+	}
+	other := &appServerSession{codexHome: m.UserClaudeHome}
+	if err := other.useClaudePlan(m, "../x"); err != nil || other.claudePlanLimits != "" {
+		t.Fatalf("an unusable account id: %q, %v", other.claudePlanLimits, err)
 	}
 }
