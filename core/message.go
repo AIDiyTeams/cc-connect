@@ -278,6 +278,11 @@ type SessionRuntime struct {
 	// discover/describe/execute/read through this turn's machine capability.
 	// Trusted control-plane metadata only; ignored outside public research.
 	ResearchExternalData bool `json:"research_external_data,omitempty"`
+	// ModelFunding, SubscriptionHarness and SubscriptionModel mark a desktop turn
+	// whose model runs on the person's own subscription; see subscription.go.
+	ModelFunding        string `json:"model_funding,omitempty"`
+	SubscriptionHarness string `json:"subscription_harness,omitempty"`
+	SubscriptionModel   string `json:"subscription_model,omitempty"`
 }
 
 const ToolProfilePublicResearch = "public_research"

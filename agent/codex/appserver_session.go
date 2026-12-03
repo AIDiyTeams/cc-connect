@@ -253,6 +253,10 @@ type appServerSession struct {
 	scratchQuotaErr       error
 	scratchQuotaNotice    bool
 	nativeWebModelCatalog string
+	// subscription: this conversation runs OpenAI's unmodified Codex (binary) on
+	// the person's own ChatGPT plan; fixed for the session's life (subscription.go).
+	subscription bool
+	binary       string
 	// modelCatalogKind records which startup catalog the process runs with (see modelCatalogFor).
 	modelCatalogKind string
 	// Process-level config cannot change when a later turn updates its model.
@@ -311,6 +315,15 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 		resumeID:                     resumeID,
 		developerInstructionsManaged: resumeID != "" && resumeID != core.ContinueSession,
 		workingMemory:                machine.usesAccountHome(codexHome),
+		subscription:                 len(startupRuntime) > 0 && startupRuntime[0].UsesSubscription(),
+		binary:                       "codex",
+	}
+	if s.subscription {
+		if machine == nil || strings.TrimSpace(machine.SubscriptionCodex) == "" {
+			cancel()
+			return nil, errSubscriptionUnavailable
+		}
+		s.binary = strings.TrimSpace(machine.SubscriptionCodex)
 	}
 	s.alive.Store(true)
 	// Bind a stable, initially empty authority file before the first start or
@@ -359,7 +372,7 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 			cancel()
 			return nil, err
 		}
-		if kind := modelCatalogFor(runtime); kind != "" {
+		if kind := modelCatalogFor(runtime); kind != "" && !s.subscription {
 			catalogEnv := s.taskRuntimeEnvFile
 			if brokerRequired {
 				s.privateCatalogEnvFile, err = createTaskRuntimeEnv(workDir, permissionsProfile)
@@ -492,7 +505,7 @@ func (s *appServerSession) startupArgs() []string {
 }
 
 func (s *appServerSession) connect(args []string) error {
-	cmd := exec.CommandContext(s.ctx, "codex", args...)
+	cmd := exec.CommandContext(s.ctx, s.binary, args...)
 	cmd.Dir = s.workDir
 	env := append([]string(nil), s.extraEnv...)
 	// Node/MCP child tools inherit the app-server environment, not the shell
@@ -1007,6 +1020,10 @@ func (s *appServerSession) SetSessionRuntime(runtime core.SessionRuntime) error 
 	}
 	runtime.OutputSchema = append(json.RawMessage(nil), runtime.OutputSchema...)
 	s.runtimeMu.Lock()
+	if s.subscription != runtime.UsesSubscription() {
+		s.runtimeMu.Unlock()
+		return fmt.Errorf("codex: who pays for the model cannot change within a conversation; start a new one")
+	}
 	if s.workbenchSkillScope != nil && *s.workbenchSkillScope != (strings.TrimSpace(runtime.ChatSessionID) != "") {
 		s.runtimeMu.Unlock()
 		return fmt.Errorf("codex: runtime skill scope changed; start a new session")
@@ -1027,7 +1044,7 @@ func (s *appServerSession) SetSessionRuntime(runtime core.SessionRuntime) error 
 	if runtime.DeveloperInstructions != "" || runtime.CmoAPI != "" {
 		s.developerInstructionsManaged = true
 	}
-	if model := strings.TrimSpace(runtime.GatewayModel); model != "" {
+	if model := runtime.ExecutionModel(); model != "" {
 		s.model = model
 	}
 	if effort := strings.TrimSpace(runtime.ReasoningEffort); effort != "" {
@@ -1276,6 +1293,10 @@ func (s *appServerSession) responsesAPIClientMetadata() map[string]string {
 	put("tomako.route_policy_id", runtime.RoutePolicyID)
 	if runtime.RoutePolicyVersion > 0 {
 		metadata["tomako.route_policy_version"] = fmt.Sprintf("%d", runtime.RoutePolicyVersion)
+	}
+	// A subscription turn's requests go to OpenAI: no Tomako ids or grants.
+	if s.subscription {
+		return nil
 	}
 	put("tomako.inference_request_id", runtime.InferenceRequestID)
 	put("tomako.route_grant", runtime.RouteGrant)

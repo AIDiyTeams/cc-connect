@@ -89,6 +89,10 @@ type localMachine struct {
 	// global AGENTS.md are linked into each brand's Codex home, as their Codex
 	// would load them.
 	UserCodexHome string
+	// SubscriptionCodex is OpenAI's unmodified Codex binary the desktop app
+	// found or ships, for conversations on the person's own ChatGPT plan
+	// (see subscription.go). Empty when this computer offers none.
+	SubscriptionCodex string
 }
 
 // parseLocalMachine reads local_machine_name, local_machine_system and
@@ -104,8 +108,10 @@ func parseLocalMachine(opts map[string]any) *localMachine {
 	control, _ := opts["local_computer_control"].(bool)
 	permissions, _ := opts["local_permission_file"].(string)
 	userCodexHome, _ := opts["local_user_codex_home"].(string)
+	subscriptionCodex, _ := opts["local_subscription_codex"].(string)
 	return &localMachine{Name: name, System: strings.TrimSpace(system), ComputerControl: control,
-		PermissionFile: strings.TrimSpace(permissions), UserCodexHome: strings.TrimSpace(userCodexHome)}
+		PermissionFile: strings.TrimSpace(permissions), UserCodexHome: strings.TrimSpace(userCodexHome),
+		SubscriptionCodex: strings.TrimSpace(subscriptionCodex)}
 }
 
 var accountHomeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)

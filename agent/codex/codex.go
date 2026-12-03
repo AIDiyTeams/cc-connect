@@ -476,9 +476,18 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 	if codexHome == "" && filepath.IsAbs(workDir) {
 		codexHome = filepath.Join(workDir, ".codex")
 	}
+	// A conversation on the person's own subscription runs OpenAI's Codex in a
+	// home of its own (subscription.go); it never touches Tomako's gateway.
+	subscription, subErr := localMachine.subscriptionFor(runtime, permissionsProfile)
+	if subErr != nil {
+		return nil, subErr
+	}
+	if subscription != nil {
+		codexHome, model, baseURL, provName = subscription.home, subscription.model, "", ""
+	}
 	// On a person's own computer every product of an account shares one Codex
 	// home, so earlier conversations and working memory are in one place.
-	if home := localMachine.accountCodexHome(runtime.UserID); home != "" && permissionsProfile == "" {
+	if home := localMachine.accountCodexHome(runtime.UserID); home != "" && permissionsProfile == "" && subscription == nil {
 		if err := os.MkdirAll(home, 0o700); err != nil {
 			slog.Warn("codex: the account's Codex home is unavailable; using the brand home", "error", err)
 		} else {
@@ -497,7 +506,11 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 		if sharedSkillsDir == "" {
 			sharedSkillsDir = strings.TrimSpace(os.Getenv("SKILLS_OL_DIR"))
 		}
-		if err := ensureCodexHomeInheritedConfig(codexHome, permissionsProfile, sharedSkillsDir); err != nil {
+		if subscription != nil {
+			if err := prepareSubscriptionHome(codexHome); err != nil {
+				return nil, err
+			}
+		} else if err := ensureCodexHomeInheritedConfig(codexHome, permissionsProfile, sharedSkillsDir); err != nil {
 			if permissionsProfile != "" {
 				return nil, fmt.Errorf("codex: cannot start fenced session: %w", err)
 			}
