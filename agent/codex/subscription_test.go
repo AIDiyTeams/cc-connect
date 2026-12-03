@@ -3,12 +3,14 @@ package codex
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/BurntSushi/toml"
 	"github.com/chenhg5/cc-connect/core"
 )
 
@@ -212,5 +214,258 @@ done
 	}
 	if _, err := os.Stat(filepath.Join(dir, "machine", "accounts", "42")); !os.IsNotExist(err) {
 		t.Fatalf("a subscription conversation used the Tomako account home: %v", err)
+	}
+}
+
+func TestOwnCodexLoginIsChosenPerAccountAndNeedsTheHome(t *testing.T) {
+	m, dir := subscriptionMachine(t)
+	m.UserCodexHome = filepath.Join(dir, "dot-codex")
+	choice := filepath.Join(dir, "subscription", "codex", "42.json")
+	if err := os.MkdirAll(filepath.Dir(choice), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(choice, []byte(`{"home":"own"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.subscriptionFor(subscriptionRuntime("42"), ""); got != nil || !errors.Is(err, errSubscriptionUnavailable) {
+		t.Fatalf("no Codex home on this computer: %+v, %v", got, err)
+	}
+	if err := os.MkdirAll(m.UserCodexHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.subscriptionFor(subscriptionRuntime("42"), "")
+	if err != nil || !got.own || got.home != m.UserCodexHome || got.binary != m.SubscriptionCodex {
+		t.Fatalf("own sign-in = %+v, %v", got, err)
+	}
+	// Another account on the same computer has made no such choice.
+	if _, err := m.subscriptionFor(subscriptionRuntime("43"), ""); !errors.Is(err, errSubscriptionUnavailable) {
+		t.Fatalf("account 43 used account 42's choice: %v", err)
+	}
+	if err := os.WriteFile(choice, []byte(`{"home":"tomako"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := m.subscriptionFor(subscriptionRuntime("42"), ""); got != nil && got.own {
+		t.Fatal("a choice other than own used the person's ~/.codex")
+	}
+}
+
+func TestOwnHomeArgsCarryTomakoToolsButNotThePersonsOrAProvider(t *testing.T) {
+	machine := `model_provider = "tomako"
+default_permissions = "tomako"
+
+[model_providers.tomako]
+env_key = "TOMAKO_MACHINE_TOKEN"
+
+[permissions.tomako]
+network = "on"
+writable_roots = ["/Users/me/brand", "/tmp/a \"b\""]
+
+[mcp_servers.tomako_desktop_browser]
+command = "/Applications/Tomako.app/Contents/MacOS/Tomako"
+args = ["browser-mcp.mjs"]
+startup_timeout_sec = 20
+
+[mcp_servers.tomako_desktop_browser.env]
+ELECTRON_RUN_AS_NODE = "1"
+
+[mcp_servers.tomako_desktop_user_posthog]
+url = "https://mcp.posthog.com/mcp"
+
+[mcp_servers.someone_elses]
+command = "x"
+`
+	args, err := ownHomeArgs(machine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, "\n")
+	for _, banned := range []string{"model_providers", "TOMAKO_MACHINE_TOKEN", "posthog", "someone_elses", `model_provider="tomako"`} {
+		if strings.Contains(joined, banned) {
+			t.Fatalf("overrides carry %q:\n%s", banned, joined)
+		}
+	}
+	// Every override is valid TOML that reads back as the machine's value.
+	var want map[string]any
+	if _, err := toml.Decode(machine, &want); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for i := 0; i < len(args); i += 2 {
+		if args[i] != "-c" {
+			t.Fatalf("args = %q", args)
+		}
+		key, value, _ := strings.Cut(args[i+1], "=")
+		var got map[string]any
+		if _, err := toml.Decode("v = "+value, &got); err != nil {
+			t.Fatalf("%s is not TOML: %v", args[i+1], err)
+		}
+		seen[key] = true
+		var expected any = "openai"
+		if key != "model_provider" {
+			expected = want
+			for _, part := range strings.Split(key, ".") {
+				expected = expected.(map[string]any)[part]
+			}
+		}
+		if fmt.Sprint(got["v"]) != fmt.Sprint(expected) {
+			t.Fatalf("%s reads back as %v, want %v", key, got["v"], expected)
+		}
+	}
+	for _, key := range []string{"model_provider", "default_permissions", "permissions.tomako", "mcp_servers.tomako_desktop_browser"} {
+		if !seen[key] {
+			t.Fatalf("missing override %s:\n%s", key, joined)
+		}
+	}
+}
+
+func TestOwnHomeInstructionsListRulesAndSkills(t *testing.T) {
+	shared := t.TempDir()
+	for name, body := range map[string]string{
+		"desktop-skills.json":          `{"version":1,"skills":["brand-update","create-image"]}`,
+		"desktop-rules.md":             "# Tomako desktop rules\n",
+		"skills/brand-update/SKILL.md": "---\nname: brand-update\ndescription: >-\n  Update the brand\n  when asked.\n---\n",
+		"skills/create-image/SKILL.md": "---\nname: create-image\ndescription: \"Make an image\"\n---\n",
+		"skills/not-listed/SKILL.md":   "---\nname: not-listed\n---\n",
+	} {
+		path := filepath.Join(shared, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bundled := filepath.Join(t.TempDir(), "skills")
+	if err := os.MkdirAll(filepath.Join(bundled, "mac-app-navigation"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundled, "mac-app-navigation", "SKILL.md"), []byte("---\ndescription: Drive Mac apps\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := ownHomeInstructions(shared, bundled)
+	for _, want := range []string{"# Tomako desktop rules", "- brand-update: Update the brand when asked.",
+		"- create-image: Make an image (file: " + filepath.Join(shared, "skills", "create-image", "SKILL.md") + ")",
+		"- mac-app-navigation: Drive Mac apps"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("instructions lack %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "not-listed") {
+		t.Fatalf("a skill outside the manifest was listed:\n%s", got)
+	}
+	if ownHomeInstructions("", "") != "" {
+		t.Fatal("no pack, no instructions")
+	}
+}
+
+// End to end: with the person's own sign-in chosen, the official Codex starts
+// in their ~/.codex, which is left exactly as it was, and gets Tomako's tools
+// and rules from the command line and the turn's instructions.
+func TestOwnCodexLoginConversationWritesNothingIntoTheirHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("desktop subscriptions are macOS only")
+	}
+	dir := t.TempDir()
+	machineHome := filepath.Join(dir, "codex-home")
+	if err := os.MkdirAll(machineHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(machineHome, "config.toml"), []byte("model_provider = \"tomako\"\n\n[mcp_servers.tomako_desktop_browser]\ncommand = \"node\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", machineHome)
+	shared := filepath.Join(dir, "tools")
+	if err := os.MkdirAll(filepath.Join(shared, "skills", "create-image"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"desktop-skills.json": `{"version":1,"skills":["create-image"]}`,
+		"desktop-rules.md": "TOMAKO-DESKTOP-RULES", "skills/create-image/SKILL.md": "---\ndescription: Make an image\n---\n"} {
+		if err := os.WriteFile(filepath.Join(shared, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("SKILLS_OL_DIR", shared)
+	own := filepath.Join(dir, "dot-codex")
+	if err := os.MkdirAll(filepath.Join(own, "skills", "mine"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"auth.json": `{"theirs":true}`, "config.toml": "model = \"gpt-6\"\n", "AGENTS.md": "mine"} {
+		if err := os.WriteFile(filepath.Join(own, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := func() string {
+		var b strings.Builder
+		_ = filepath.Walk(own, func(path string, info os.FileInfo, err error) error {
+			if err == nil {
+				data, _ := os.ReadFile(path)
+				fmt.Fprintf(&b, "%s %v %s\n", path, info.Mode(), data)
+			}
+			return nil
+		})
+		return b.String()
+	}
+	before := snapshot()
+	forkDir := filepath.Join(dir, "fork")
+	if err := os.MkdirAll(forkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeCodexScript(t, forkDir, "#!/bin/sh\nexit 1\n", "exit 1")
+	t.Setenv("PATH", forkDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	record := filepath.Join(dir, "started")
+	binary := filepath.Join(dir, "official", "codex")
+	if err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\necho \"$CODEX_HOME\" > " + shellSingleQuote(record) + "\necho \"$@\" >> " + shellSingleQuote(record) + `
+while IFS= read -r line; do
+  case "$line" in *'"method":"initialize"'*) printf '{"id":1,"result":{}}\n' ;; esac
+done
+`
+	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	permissions := filepath.Join(dir, "machine", "permissions.json")
+	if err := os.MkdirAll(filepath.Join(dir, "machine", "subscription", "codex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "machine", "subscription", "codex", "42.json"), []byte(`{"home":"own"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(map[string]any{
+		"work_dir": t.TempDir(), "backend": "app_server", "app_server_url": "stdio", "mode": "workspace",
+		"local_machine_name": "Mac", "local_permission_file": permissions, "local_subscription_codex": binary,
+		"local_user_codex_home": own,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := a.(*Agent).StartSessionWithRuntime(context.Background(), "", subscriptionRuntime("42"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	s := session.(*appServerSession)
+	if s.cmd.Path != binary || envValue(s.cmd.Env, "CODEX_HOME") != own {
+		t.Fatalf("started %s in %s", s.cmd.Path, envValue(s.cmd.Env, "CODEX_HOME"))
+	}
+	args := strings.Join(s.cmd.Args, " ")
+	for _, want := range []string{`model="gpt-6.2-sol"`, `model_provider="openai"`, `mcp_servers.tomako_desktop_browser={command = "node"}`} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("official Codex args lack %s: %s", want, args)
+		}
+	}
+	if strings.Contains(args, "openai_base_url") || strings.Contains(args, "model_catalog_json") {
+		t.Fatalf("official Codex args = %s", args)
+	}
+	instructions := fmt.Sprint(s.turnDeveloperInstructions())
+	if !strings.Contains(instructions, "TOMAKO-DESKTOP-RULES") || !strings.Contains(instructions, "create-image: Make an image") {
+		t.Fatalf("turn instructions lack Tomako's rules or skills: %s", instructions)
+	}
+	if after := snapshot(); after != before {
+		t.Fatalf("the person's ~/.codex changed:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "machine", "subscription", "codex", "42")); !os.IsNotExist(err) {
+		t.Fatalf("a Tomako subscription home was made: %v", err)
 	}
 }

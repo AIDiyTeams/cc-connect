@@ -501,7 +501,9 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 	// host's provider/cc-switch configuration is available without re-declaring
 	// providers in every cc-connect project. ensureCodexProviderConfig below
 	// can still upsert per-session overrides on top of the inherited baseline.
-	if codexHome != "" {
+	// Nothing is written into the person's own ~/.codex: such a session passes
+	// Tomako's tools, rules and skills when it starts (appserver_session.go).
+	if codexHome != "" && (subscription == nil || !subscription.own) {
 		sharedSkillsDir := strings.TrimSpace(envValue(extraEnv, "SKILLS_OL_DIR"))
 		if sharedSkillsDir == "" {
 			sharedSkillsDir = strings.TrimSpace(os.Getenv("SKILLS_OL_DIR"))

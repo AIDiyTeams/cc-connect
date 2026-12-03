@@ -1,12 +1,16 @@
 package codex
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 
+	"github.com/BurntSushi/toml"
 	"github.com/chenhg5/cc-connect/core"
 )
 
@@ -22,6 +26,12 @@ import (
 //
 // Everything else (platform tools, skills, AGENTS.md, MCP servers, permission
 // mode) is the same as a Tomako-funded desktop conversation.
+//
+// The person may instead choose the ChatGPT sign-in Codex already has on this
+// computer (their own ~/.codex), as they would in Codex itself. Then the
+// session runs in that home and writes nothing into it: Tomako's MCP servers
+// and permission profiles come as -c overrides, its desktop rules and skills
+// as developer instructions, and Disconnect only stops using it.
 
 var errSubscriptionUnavailable = errors.New("codex: this computer cannot run the person's own subscription")
 
@@ -30,6 +40,7 @@ type subscriptionSession struct {
 	binary string // the official Codex binary
 	home   string // its Codex home, where the person signed in
 	model  string
+	own    bool // home is the person's own ~/.codex; nothing is written into it
 }
 
 // subscriptionCodexHome is the Codex home the desktop app signs the account
@@ -68,11 +79,200 @@ func (m *localMachine) subscriptionFor(runtime core.SessionRuntime, permissionsP
 	if home == "" {
 		return nil, fmt.Errorf("%w: unknown account", errSubscriptionUnavailable)
 	}
+	if m.usesOwnCodexLogin(runtime.UserID) {
+		// Codex may keep this sign-in in the keychain, so only the home itself
+		// is checked; the desktop app confirmed the sign-in when connecting.
+		own := filepath.Clean(strings.TrimSpace(m.UserCodexHome))
+		if info, err := os.Stat(own); !filepath.IsAbs(own) || err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("%w: Codex is not signed in on this computer", errSubscriptionUnavailable)
+		}
+		return &subscriptionSession{binary: binary, home: own, model: runtime.ExecutionModel(), own: true}, nil
+	}
 	// Only whether the person has signed in; the file itself is Codex's.
 	if _, err := os.Lstat(filepath.Join(home, "auth.json")); err != nil {
 		return nil, fmt.Errorf("%w: ChatGPT is not connected in Tomako on this computer", errSubscriptionUnavailable)
 	}
 	return &subscriptionSession{binary: binary, home: home, model: runtime.ExecutionModel()}, nil
+}
+
+// usesOwnCodexLogin reports whether the person chose this computer's existing
+// Codex sign-in: the desktop app writes {"home":"own"} beside the account's
+// subscription home (<userID>.json).
+func (m *localMachine) usesOwnCodexLogin(userID string) bool {
+	home := m.subscriptionCodexHome(userID)
+	if home == "" {
+		return false
+	}
+	data, err := os.ReadFile(home + ".json")
+	if err != nil || len(data) > 1024 {
+		return false
+	}
+	var choice struct {
+		Home string `json:"home"`
+	}
+	return json.Unmarshal(data, &choice) == nil && choice.Home == "own"
+}
+
+// ownHomeArgs are the -c overrides that give a session in the person's own
+// Codex home what the machine's Codex home gives a Tomako conversation: the
+// desktop app's MCP servers (not the person's, which their home already has)
+// and permission profiles. OpenAI is named as the provider, whatever the
+// person's own config chooses, so the turn runs on their ChatGPT plan.
+func ownHomeArgs(machineConfig string) ([]string, error) {
+	var config map[string]any
+	if _, err := toml.Decode(machineConfig, &config); err != nil {
+		return nil, fmt.Errorf("codex: read machine config: %w", err)
+	}
+	args := []string{"-c", `model_provider="openai"`}
+	add := func(key string, value any) {
+		args = append(args, "-c", key+"="+inlineTOML(value))
+	}
+	if value, ok := config["default_permissions"]; ok {
+		add("default_permissions", value)
+	}
+	for _, table := range []string{"permissions", "mcp_servers"} {
+		entries, _ := config[table].(map[string]any)
+		names := make([]string, 0, len(entries))
+		for name := range entries {
+			if table == "mcp_servers" && (!strings.HasPrefix(name, "tomako_desktop_") || strings.HasPrefix(name, "tomako_desktop_user_")) {
+				continue
+			}
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			add(table+"."+tomlKey(name), entries[name])
+		}
+	}
+	return args, nil
+}
+
+// inlineTOML writes a decoded TOML value back as an inline value for -c.
+func inlineTOML(value any) string {
+	switch v := value.(type) {
+	case string:
+		data, _ := json.Marshal(v) // a JSON string is a TOML basic string
+		return string(data)
+	case bool:
+		return strconv.FormatBool(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	case []any:
+		parts := make([]string, len(v))
+		for i, item := range v {
+			parts[i] = inlineTOML(item)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case []map[string]any:
+		parts := make([]string, len(v))
+		for i, item := range v {
+			parts[i] = inlineTOML(item)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		parts := make([]string, len(keys))
+		for i, key := range keys {
+			parts[i] = tomlKey(key) + " = " + inlineTOML(v[key])
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
+	default:
+		data, _ := json.Marshal(fmt.Sprint(v))
+		return string(data)
+	}
+}
+
+func tomlKey(key string) string {
+	if key != "" && strings.Trim(key, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == "" {
+		return key
+	}
+	data, _ := json.Marshal(key)
+	return string(data)
+}
+
+// ownHomeInstructions are the desktop rules and Tomako skills a session in the
+// person's own Codex home would otherwise find in AGENTS.md and skills/.
+// Codex reads the person's own AGENTS.md and skills there itself.
+func ownHomeInstructions(sharedDir, bundledSkillsDir string) string {
+	var b strings.Builder
+	if sharedDir != "" {
+		if names, err := readPlatformSkills(sharedDir); err == nil && names != nil {
+			if rules, err := os.ReadFile(filepath.Join(sharedDir, desktopRulesFile)); err == nil {
+				b.WriteString(strings.TrimRight(string(rules), "\n") + "\n\n")
+			}
+		}
+	}
+	var skills []string
+	if names, err := readPlatformSkills(sharedDir); err == nil {
+		for _, name := range names {
+			skills = append(skills, filepath.Join(sharedDir, "skills", name, "SKILL.md"))
+		}
+	}
+	if entries, err := os.ReadDir(bundledSkillsDir); err == nil && bundledSkillsDir != "" {
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.Name(), ".") {
+				skills = append(skills, filepath.Join(bundledSkillsDir, entry.Name(), "SKILL.md"))
+			}
+		}
+	}
+	var listed []string
+	for _, file := range skills {
+		if _, err := os.Stat(file); err != nil {
+			continue
+		}
+		line := "- " + filepath.Base(filepath.Dir(file))
+		if description := skillDescription(file); description != "" {
+			line += ": " + description
+		}
+		listed = append(listed, line+" (file: "+file+")")
+	}
+	if len(listed) > 0 {
+		b.WriteString("## Tomako skills\n\nThese skills are available in this conversation in addition to your own. Before using one, read its SKILL.md in full and follow it.\n\n")
+		b.WriteString(strings.Join(listed, "\n") + "\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// skillDescription is a SKILL.md's one-line front-matter description, if any.
+func skillDescription(file string) string {
+	data, err := os.ReadFile(file)
+	if err != nil || !strings.HasPrefix(string(data), "---") {
+		return ""
+	}
+	lines := strings.Split(string(data), "\n")[1:]
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "---" {
+			break
+		}
+		if value, ok := strings.CutPrefix(line, "description:"); ok {
+			value = strings.TrimSpace(value)
+			if strings.HasPrefix(value, ">") || strings.HasPrefix(value, "|") {
+				// A block scalar: its indented lines, folded into one.
+				var folded []string
+				for _, next := range lines[i+1:] {
+					if !strings.HasPrefix(next, " ") && !strings.HasPrefix(next, "\t") {
+						break
+					}
+					folded = append(folded, strings.TrimSpace(next))
+				}
+				return strings.Join(folded, " ")
+			}
+			if value == "" {
+				return ""
+			}
+			if unquoted, err := strconv.Unquote(value); err == nil {
+				return unquoted
+			}
+			return strings.Trim(value, "'")
+		}
+	}
+	return ""
 }
 
 // prepareSubscriptionHome gives the subscription home the desktop app's own

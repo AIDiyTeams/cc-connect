@@ -257,6 +257,10 @@ type appServerSession struct {
 	// the person's own ChatGPT plan; fixed for the session's life (subscription.go).
 	subscription bool
 	binary       string
+	// In the person's own ~/.codex (subscription.go): Tomako's MCP servers and
+	// permission profiles as -c overrides, its rules and skills as instructions.
+	ownHomeArgs  []string
+	ownHomeRules string
 	// modelCatalogKind records which startup catalog the process runs with (see modelCatalogFor).
 	modelCatalogKind string
 	// Process-level config cannot change when a later turn updates its model.
@@ -324,6 +328,12 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 			return nil, errSubscriptionUnavailable
 		}
 		s.binary = strings.TrimSpace(machine.SubscriptionCodex)
+		if own := strings.TrimSpace(machine.UserCodexHome); own != "" && filepath.Clean(own) == filepath.Clean(s.codexHome) {
+			if err := s.prepareOwnHome(); err != nil {
+				cancel()
+				return nil, err
+			}
+		}
 	}
 	s.alive.Store(true)
 	// Bind a stable, initially empty authority file before the first start or
@@ -500,8 +510,35 @@ func (s *appServerSession) startupArgs() []string {
 	if s.workingMemory {
 		args = append(args, memoryArgs()...)
 	}
+	args = append(args, s.ownHomeArgs...)
 	args = append(args, s.securityStartupArgs...)
 	return args
+}
+
+// prepareOwnHome reads what a session in the person's own Codex home needs
+// from the machine's Codex home and the app's tool pack, writing nothing.
+func (s *appServerSession) prepareOwnHome() error {
+	machineHome, err := resolveCodexHomeForConfig("")
+	if err != nil {
+		return err
+	}
+	config, err := os.ReadFile(filepath.Join(machineHome, "config.toml"))
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("codex: read machine config: %w", err)
+	}
+	if s.ownHomeArgs, err = ownHomeArgs(string(config)); err != nil {
+		return err
+	}
+	sharedDir := strings.TrimSpace(envValue(s.extraEnv, "SKILLS_OL_DIR"))
+	if sharedDir == "" {
+		sharedDir = strings.TrimSpace(os.Getenv("SKILLS_OL_DIR"))
+	}
+	bundled := ""
+	if binary, err := os.Executable(); err == nil {
+		bundled = filepath.Join(filepath.Dir(binary), "..", "skills")
+	}
+	s.ownHomeRules = ownHomeInstructions(sharedDir, bundled)
+	return nil
 }
 
 func (s *appServerSession) connect(args []string) error {
@@ -1203,6 +1240,9 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 		}
 		local = localMachineInstructions(s.localMachine, s.localProjectDirs, workingDir, s.workDir, records)
 	}
+		if s.ownHomeRules != "" {
+			local = strings.TrimRight(s.ownHomeRules+"\n\n"+local, "\n")
+		}
 	// A desktop machine always describes itself, even on turns where the
 	// application sends no policy of its own.
 	if !s.developerInstructionsManaged && local == "" {
