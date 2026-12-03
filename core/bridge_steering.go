@@ -140,6 +140,7 @@ func (bs *BridgeServer) rotateAuthority(r bridgeRotateAuthority) string {
 		return "REJECTED"
 	}
 	runtime := normalizeSessionRuntime(*r.Runtime)
+	runtime.SealKey = ""
 	bs.enginesMu.RLock()
 	refs := make([]*bridgeEngineRef, 0, len(bs.engines))
 	for _, ref := range bs.engines {

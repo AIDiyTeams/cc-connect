@@ -214,6 +214,12 @@ func (b *capabilityBroker) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	endpoint, err := validateBrokerRequest(input, body, runtime, b.origin)
+	if err == nil && b.direct && sendsToMethod(input.Method, endpoint.Path, runtime) {
+		// On a person's own computer, material goes to a cloud method only through
+		// the team tool, which asks the user, keeps the outbound limit and records
+		// what was sent. A command must not send it around all three.
+		err = fmt.Errorf("methods are started and continued with the team tool")
+	}
 	if err != nil {
 		brokerReject(w, http.StatusForbidden)
 		return
@@ -336,6 +342,18 @@ func validateBrokerRequest(input brokerRequest, body []byte, runtime core.Sessio
 		return deny()
 	}
 	return u, nil
+}
+
+var methodRunControlPath = regexp.MustCompile(`^/runs/mr-[0-9a-f]{32}/(stop|clear)$`)
+
+// sendsToMethod reports a write to the product's cloud method API that can carry
+// material: everything but stopping a run and clearing its cloud copy.
+func sendsToMethod(method, path string, runtime core.SessionRuntime) bool {
+	rest, ok := strings.CutPrefix(path, "/api/workspaces/"+runtime.WorkspaceID+"/products/"+runtime.BrandID+"/cmo/methods")
+	if !ok || method == "GET" || (rest != "" && rest[0] != '/') {
+		return false
+	}
+	return !methodRunControlPath.MatchString(rest)
 }
 
 type brokerXSearchRequest struct {

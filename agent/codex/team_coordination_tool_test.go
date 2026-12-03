@@ -109,7 +109,21 @@ func TestTeamCoordinationMethodArgumentsAreChecked(t *testing.T) {
 		{"operation": "method", "methodAction": "run", "requestId": "bp-1", "methodInput": map[string]any{"request": "x"}},
 		{"operation": "method", "methodAction": "status", "runId": testPlanID},
 		{"operation": "method", "methodAction": "status", "runId": testRunID, "methodId": "business_plan"},
-		{"operation": "method", "methodAction": "answer", "runId": testRunID, "requestId": "bad id", "methodInput": map[string]any{"keyPoints": "x"}},
+		{"operation": "method", "methodAction": "answer", "runId": testRunID, "requestId": "a-1", "methodInput": map[string]any{"keyPoints": "x"}},
+		{"operation": "method", "methodAction": "plan", "requestId": "a-1", "methodInput": map[string]any{"keyPoints": "x"}},
+		{"operation": "method", "methodAction": "continue", "runId": testRunID, "requestId": "bad id", "methodInput": map[string]any{"keyPoints": "x"}},
+		{"operation": "method", "methodAction": "continue", "requestId": "a-1", "methodInput": map[string]any{"keyPoints": "x"}},
+		{"operation": "method", "methodAction": "continue", "runId": testRunID, "requestId": "a-1", "methodInput": map[string]any{"keyPoints": "x", "complete": "yes"}},
+		{"operation": "method", "methodAction": "run", "methodId": "business_plan", "requestId": "a-1", "methodInput": map[string]any{"keyPoints": "x", "complete": true}},
+		{"operation": "method", "methodAction": "continue", "runId": testRunID, "methodId": "business_plan", "requestId": "a-1", "methodInput": map[string]any{"keyPoints": "x"}},
+		{"operation": "method", "methodAction": "stop", "runId": testRunID, "deliverableIndex": float64(0)},
+		{"operation": "method", "methodAction": "download", "runId": testRunID},
+		{"operation": "method", "methodAction": "download", "runId": testRunID, "deliverableIndex": float64(-1)},
+		{"operation": "method", "methodAction": "download", "runId": testRunID, "deliverableIndex": float64(100)},
+		{"operation": "method", "methodAction": "download", "runId": testRunID, "deliverableIndex": 1.5},
+		{"operation": "method", "methodAction": "download", "runId": testRunID, "deliverableIndex": "0"},
+		{"operation": "method", "methodAction": "clear"},
+		{"operation": "status", "planId": testPlanID, "deliverableIndex": float64(1)},
 		{"operation": "handoff", "methodAction": "run"},
 	} {
 		if _, _, _, err := teamCoordinationRequest(arguments); err == nil {
@@ -158,9 +172,16 @@ func TestTeamCoordinationArgumentsMapToTheHelperContract(t *testing.T) {
 		{"method run", map[string]any{"operation": "method", "methodAction": "run", "methodId": "business_plan", "requestId": "bp-1",
 			"methodInput": map[string]any{"request": "Seed deck", "sources": []any{map[string]any{"name": "model.xlsx"}}}}, []string{"run"},
 			`{"input":{"request":"Seed deck","sources":[{"name":"model.xlsx"}]},"methodId":"business_plan","requestId":"bp-1"}`},
-		{"method answer", map[string]any{"operation": "method", "methodAction": "answer", "runId": testRunID, "requestId": "a-1",
-			"methodInput": map[string]any{"keyPoints": "Seed USD 3M"}}, []string{"answer", testRunID},
-			`{"answers":{"keyPoints":"Seed USD 3M"},"requestId":"a-1"}`},
+		{"method continue", map[string]any{"operation": "method", "methodAction": "continue", "runId": testRunID, "requestId": "a-1",
+			"methodInput": map[string]any{"keyPoints": "Seed USD 3M", "complete": true}}, []string{"continue", testRunID},
+			`{"input":{"complete":true,"keyPoints":"Seed USD 3M"},"requestId":"a-1"}`},
+		{"method input passes through", map[string]any{"operation": "method", "methodAction": "continue", "runId": testRunID, "requestId": "a-2",
+			"methodInput": map[string]any{"sources": []any{map[string]any{"path": "/w/a.xlsx", "keyPoints": "k", "replaces": "old.xlsx", "position": "p1"}},
+				"files": []any{map[string]any{"path": "/w/b.pdf", "replaces": "c.pdf"}}}}, []string{"continue", testRunID},
+			`{"input":{"files":[{"path":"/w/b.pdf","replaces":"c.pdf"}],"sources":[{"keyPoints":"k","path":"/w/a.xlsx","position":"p1","replaces":"old.xlsx"}]},"requestId":"a-2"}`},
+		{"method clear", map[string]any{"operation": "method", "methodAction": "clear", "runId": testRunID, "deliverableIndex": nil}, []string{"clear", testRunID}, ""},
+		{"method download", map[string]any{"operation": "method", "methodAction": "download", "runId": testRunID, "deliverableIndex": float64(0)},
+			[]string{"download", testRunID, "0"}, ""},
 		{"method status", map[string]any{"operation": "method", "methodAction": "status", "runId": testRunID}, []string{"status", testRunID}, ""},
 		{"method stop", map[string]any{"operation": "method", "methodAction": "stop", "runId": testRunID}, []string{"stop", testRunID}, ""},
 	} {
@@ -444,9 +465,14 @@ func TestHelperFallbackOnlyForCmoTurnsOnThreadsWithoutTheTool(t *testing.T) {
 		text, _ := mode["settings"].(map[string]any)["developer_instructions"].(string)
 		return text
 	}
-	if text := instructions(); !strings.Contains(text, teamCoordinationHelperFallback) || !strings.Contains(text, "cmo-handoff.mjs") {
+	if text := instructions(); !strings.Contains(text, teamCoordinationHelperFallback(false)) || !strings.Contains(text, "cmo-handoff.mjs") {
 		t.Fatalf("a thread without the tool lost its route to the CMO operations: %q", text)
 	}
+	s.localMachine = &localMachine{Name: "Mac"}
+	if text := instructions(); strings.Contains(text, "method run") || strings.Contains(text, "method continue") || !strings.Contains(text, "method status <runId>") {
+		t.Fatalf("a command on the user's own computer must not be offered sending: %q", text)
+	}
+	s.localMachine = nil
 	s.threadTeamTool.Store(true)
 	if strings.Contains(instructions(), "cmo-handoff.mjs") {
 		t.Fatal("a thread with the tool must not be pointed at the helper")

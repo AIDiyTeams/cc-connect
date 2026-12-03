@@ -643,6 +643,13 @@ const (
 	MsgWsNotFoundHint           MsgKey = "ws_not_found_hint"
 	MsgWsNotFoundHintGitOnly    MsgKey = "ws_not_found_hint_git_only"
 	MsgIsolationUnavailable     MsgKey = "isolation_unavailable"
+	MsgSealedSessionUnavailable MsgKey = "sealed_session_unavailable"
+	MsgMethodConsentHeader      MsgKey = "method_consent_header"
+	MsgMethodConsentFiles       MsgKey = "method_consent_files"
+	MsgMethodConsentCap         MsgKey = "method_consent_cap"
+	MsgMethodConsentRetention   MsgKey = "method_consent_retention"
+	MsgMethodConsentApprove     MsgKey = "method_consent_approve"
+	MsgMethodConsentDecline     MsgKey = "method_consent_decline"
 	MsgWsResolutionError        MsgKey = "ws_resolution_error"
 	MsgWsCloneProgress          MsgKey = "ws_clone_progress"
 	MsgWsCloneSuccess           MsgKey = "ws_clone_success"
@@ -4175,6 +4182,56 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "此頻道未找到工作區。請發送 git 倉庫地址，或使用 `/workspace init <git倉庫地址>`。",
 		LangJapanese:           "このチャンネルにワークスペースが見つかりません。git URL を送信するか、`/workspace init <git-url>` を使用してください。",
 		LangSpanish:            "No se encontró workspace para este canal. Envía una URL de repo git o usa `/workspace init <git-url>`.",
+	},
+	// Starts with the code the control plane looks for, in every language.
+	MsgSealedSessionUnavailable: {
+		LangEnglish:            "SESSION_MATERIAL_UNAVAILABLE: what this session worked with is no longer available here.",
+		LangChinese:            "SESSION_MATERIAL_UNAVAILABLE：这里已没有该会话所用的资料。",
+		LangTraditionalChinese: "SESSION_MATERIAL_UNAVAILABLE：這裡已沒有該會話所用的資料。",
+		LangJapanese:           "SESSION_MATERIAL_UNAVAILABLE: このセッションの資料はここにはもうありません。",
+		LangSpanish:            "SESSION_MATERIAL_UNAVAILABLE: el material de esta sesión ya no está disponible aquí.",
+	},
+	MsgMethodConsentHeader: {
+		LangEnglish:            "Send to the cloud",
+		LangChinese:            "发送到云端",
+		LangTraditionalChinese: "傳送到雲端",
+		LangJapanese:           "クラウドへ送信",
+		LangSpanish:            "Enviar a la nube",
+	},
+	MsgMethodConsentFiles: {
+		LangEnglish:            "Send these whole files for this task?",
+		LangChinese:            "这项任务需要发送以下完整文件，是否发送？",
+		LangTraditionalChinese: "這項任務需要傳送以下完整檔案，是否傳送？",
+		LangJapanese:           "この作業のため、次のファイルをそのまま送信しますか？",
+		LangSpanish:            "¿Enviar estos archivos completos para esta tarea?",
+	},
+	MsgMethodConsentCap: {
+		LangEnglish:            "This task would have sent %s characters and %s files (%s) in total, more than the usual %s characters, %s files or %s. Send it anyway?",
+		LangChinese:            "发送后，这项任务累计会发出 %s 个字符、%s 个文件（%s），超过通常的 %s 个字符、%s 个文件或 %s。仍要发送吗？",
+		LangTraditionalChinese: "傳送後，這項任務累計會送出 %s 個字元、%s 個檔案（%s），超過通常的 %s 個字元、%s 個檔案或 %s。仍要傳送嗎？",
+		LangJapanese:           "送信すると、この作業で合計 %s 文字・%s ファイル（%s）となり、通常の %s 文字・%s ファイル・%s を超えます。送信しますか？",
+		LangSpanish:            "Con este envío la tarea sumará %s caracteres y %s archivos (%s), más de los %s caracteres, %s archivos o %s habituales. ¿Enviar de todos modos?",
+	},
+	MsgMethodConsentRetention: {
+		LangEnglish:            "It is sent encrypted to Tomako's cloud for this task and deleted 7 days after its last use, or as soon as you clear it.",
+		LangChinese:            "内容会加密发送到 Tomako 云端，用于这项任务；最后一次使用 7 天后删除，你也可以随时清除。",
+		LangTraditionalChinese: "內容會加密傳送到 Tomako 雲端，用於這項任務；最後一次使用 7 天後刪除，你也可以隨時清除。",
+		LangJapanese:           "内容は暗号化してこの作業のために Tomako のクラウドへ送信され、最後の使用から 7 日後、または消去した時点で削除されます。",
+		LangSpanish:            "Se envía cifrado a la nube de Tomako para esta tarea y se borra 7 días después de su último uso, o en cuanto lo borres.",
+	},
+	MsgMethodConsentApprove: {
+		LangEnglish:            "Send",
+		LangChinese:            "发送",
+		LangTraditionalChinese: "傳送",
+		LangJapanese:           "送信する",
+		LangSpanish:            "Enviar",
+	},
+	MsgMethodConsentDecline: {
+		LangEnglish:            "Don't send",
+		LangChinese:            "不发送",
+		LangTraditionalChinese: "不傳送",
+		LangJapanese:           "送信しない",
+		LangSpanish:            "No enviar",
 	},
 	MsgIsolationUnavailable: {
 		LangEnglish:            "This conversation cannot start securely. Please ask the administrator to check the connection.",

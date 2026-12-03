@@ -42,8 +42,9 @@ type Session struct {
 	// so that automated activity cannot prevent idle session rotation.
 	LastUserActivity time.Time `json:"last_user_activity,omitempty"`
 
-	mu   sync.Mutex `json:"-"`
-	busy bool       `json:"-"`
+	mu        sync.Mutex `json:"-"`
+	busy      bool       `json:"-"`
+	noHistory bool       `json:"-"`
 }
 
 func (s *Session) TryLock() bool {
@@ -81,9 +82,28 @@ func (s *Session) unlock(update bool) {
 	}
 }
 
+// DisableHistory keeps this session's text out of the store: the agent holds
+// the conversation, and what the store holds is only the ID to resume it.
+func (s *Session) DisableHistory() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.noHistory = true
+	s.History = nil
+}
+
+// historyDisabled reports whether the session's text must not leave its workspace.
+func (s *Session) historyDisabled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.noHistory
+}
+
 func (s *Session) AddHistory(role, content string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.noHistory {
+		return
+	}
 	s.History = append(s.History, HistoryEntry{
 		Role:      role,
 		Content:   clipHistoryContent(content),

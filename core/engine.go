@@ -328,6 +328,11 @@ type Engine struct {
 
 	// Data directory for socket path injection
 	dataDir string
+
+	// Sealed sessions (sealed_session.go): turns Stop waits for.
+	sealedMu     sync.Mutex
+	sealedClosed bool // protected by sealedMu
+	sealedWork   sync.WaitGroup
 }
 
 // workspaceInitFlow tracks a channel that is being onboarded to a workspace.
@@ -366,6 +371,7 @@ type interactiveState struct {
 	mediaDeliveryMode      string // protected by mu; scoped to the current turn
 	turnBudgetSeconds      int    // protected by mu; replaced for every foreground/queued turn
 	agentSession           AgentSession
+	startErr               error // why agentSession could not be started
 	platform               Platform
 	replyCtx               any
 	currentMessageID       string
@@ -818,6 +824,7 @@ func (e *Engine) SetMultiWorkspace(baseDir, bindingStorePath string) {
 	e.workspacePool = newWorkspacePool(DefaultWorkspaceIdleTimeout)
 	e.initFlows = make(map[string]*workspaceInitFlow)
 	go e.runIdleReaper()
+	go e.runSealedSweeper()
 }
 
 // SetWorkspaceShare configures shared skill-library forwarding for multi-workspace.
@@ -2467,6 +2474,7 @@ func (e *Engine) Stop() error {
 			state.agentSession.Close()
 		}
 	}
+	e.stopSealedWork()
 
 	if e.rateLimiter != nil {
 		e.rateLimiter.Stop()
@@ -2868,6 +2876,11 @@ func (e *Engine) startMessageRecallMonitor(sessionKey string) context.CancelFunc
 }
 
 func (e *Engine) handleMessage(p Platform, msg *Message) {
+	if msg.Runtime.SealKey != "" && !msg.Recalled {
+		e.handleSealedMessage(p, msg)
+		return
+	}
+	msg.Runtime.SealKey = ""
 	isolated := msg.Runtime.IsolationKey != ""
 	var isolatedWorkspace string
 	if isolated {
@@ -4275,7 +4288,14 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 	}
 
 	if state.agentSession == nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
+		switch {
+		case msg.Runtime.Sealed && errors.Is(state.startErr, ErrSessionMaterialUnavailable):
+			e.failSealedTurn(p, msg)
+		case msg.Runtime.Sealed:
+			e.failTurn(p, msg.ReplyCtx, turnFailureAgentStart, e.i18n.T(MsgFailedToStartAgentSession))
+		default:
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
+		}
 		return
 	}
 
@@ -4379,9 +4399,17 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 	state.mu.Lock()
 	alive := state.agentSession != nil && state.agentSession.Alive() && !state.stopped && !state.eventsNeedResync
 	state.mu.Unlock()
-	if alive {
+	if alive && !msg.Runtime.Sealed {
 		e.startUnsolicitedReader(state, session, sessions, interactiveKey, workspaceDir)
 	}
+}
+
+// hookContent is what hooks may see of a session's text: nothing of a sealed one.
+func hookContent(session *Session, content string) string {
+	if session != nil && session.historyDisabled() {
+		return ""
+	}
+	return content
 }
 
 func (e *Engine) logTurnStoppedBeforeAgent(key, messageID, phase string) {
@@ -4425,6 +4453,14 @@ func (e *Engine) finishStoppedLaunch(launch *turnLaunch, state *interactiveState
 // getOrCreateWorkspaceAgent returns (or creates) a scoped agent and session manager.
 // workspace must be a normalized path (from resolveWorkspace or normalizeWorkspacePath).
 func (e *Engine) getOrCreateWorkspaceAgent(workspace string) (Agent, *SessionManager, error) {
+	h := sha256.Sum256([]byte(workspace))
+	return e.workspaceAgentWithStore(workspace, filepath.Join(filepath.Dir(e.sessions.StorePath()),
+		fmt.Sprintf("%s_ws_%s.json", e.name, hex.EncodeToString(h[:4]))))
+}
+
+// workspaceAgentWithStore is getOrCreateWorkspaceAgent with the session file
+// to use; empty keeps the sessions in memory.
+func (e *Engine) workspaceAgentWithStore(workspace, sessionFile string) (Agent, *SessionManager, error) {
 	if e.workspacePool == nil {
 		return nil, nil, fmt.Errorf("workspace pool not initialized (multi-workspace mode not enabled)")
 	}
@@ -4510,9 +4546,6 @@ func (e *Engine) getOrCreateWorkspaceAgent(workspace string) (Agent, *SessionMan
 	}
 
 	// Create per-workspace session manager
-	h := sha256.Sum256([]byte(workspace))
-	sessionFile := filepath.Join(filepath.Dir(e.sessions.StorePath()),
-		fmt.Sprintf("%s_ws_%s.json", e.name, hex.EncodeToString(h[:4])))
 	sessions := NewSessionManager(sessionFile)
 
 	ws.agent = agent
@@ -4637,7 +4670,7 @@ func (e *Engine) getOrCreateInteractiveStateWithRuntime(sessionKey string, p Pla
 		return state
 	}
 	if start.err != nil {
-		newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true}
+		newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, startErr: start.err}
 		state := e.publishInteractiveState(sessionKey, newState, startup)
 		unlockStartup()
 		slog.Error("failed to start interactive session", "error", start.err, "elapsed", start.elapsed)
@@ -4919,7 +4952,7 @@ func (e *Engine) startInteractiveAgent(sessionKey string, p Platform, session *S
 	// cc-connect project that happens to share a Session row), the agent
 	// can detect the mismatch and we should clear the ID rather than
 	// resume a conversation that has nothing to do with this project.
-	if startSessionID != "" {
+	if startSessionID != "" && !runtime.Sealed {
 		if validator, ok := agent.(SessionIDValidator); ok && !validator.ValidateSessionID(e.ctx, startSessionID) {
 			slog.Warn("session ID does not belong to this project, clearing it",
 				"session_key", sessionKey, "invalid_session_id", startSessionID)
@@ -4932,7 +4965,7 @@ func (e *Engine) startInteractiveAgent(sessionKey string, p Platform, session *S
 	startAt := time.Now()
 	agentSession, err := startSessionWithRuntime(e.ctx, agent, startSessionID, runtime)
 	startElapsed := time.Since(startAt)
-	if err != nil && startSessionID != "" {
+	if err != nil && startSessionID != "" && !runtime.Sealed {
 		// If resume/continue failed, try a fresh session as fallback.
 		slog.Error("session resume failed, falling back to fresh session",
 			"session_key", sessionKey, "failed_session_id", startSessionID,
@@ -6362,7 +6395,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				toolInput := truncateIf(event.ToolInput, permLimit)
 				prompt := fmt.Sprintf(e.i18n.T(MsgPermissionPrompt), event.ToolName, toolInput)
-				e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput)
+				e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput, session)
 			}
 
 			// Stop idle timer while waiting for user permission response;
@@ -6530,7 +6563,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Event:      HookEventMessageSent,
 					SessionKey: sessionKey,
 					Platform:   p.Name(),
-					Content:    baseResponse,
+					Content:    hookContent(session, baseResponse),
 				})
 			}
 
@@ -6586,7 +6619,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 			// DEBUG: full assistant response for in-depth debugging.
-			if slog.Default().Enabled(e.ctx, slog.LevelDebug) {
+			if !session.historyDisabled() && slog.Default().Enabled(e.ctx, slog.LevelDebug) {
 				slog.Debug("turn response",
 					"session", session.ID,
 					"agent_session", session.GetAgentSessionID(),
@@ -6971,12 +7004,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			if event.Error != nil {
 				errMsg := event.Error.Error()
-				slog.Error("agent error", "error", event.Error)
+				// An agent's error may quote the conversation.
+				logged := errMsg
+				if session.historyDisabled() {
+					logged = "agent error in a sealed session"
+				}
+				slog.Error("agent error", "error", logged)
 				e.hooks.Emit(HookEvent{
 					Event:      HookEventError,
 					SessionKey: sessionKey,
 					Platform:   p.Name(),
-					Error:      event.Error.Error(),
+					Error:      logged,
 				})
 				userMsg := fmt.Sprintf(e.i18n.T(MsgError), errMsg)
 				for _, h := range agentErrorHandlers {
@@ -7035,7 +7073,7 @@ channelClosed:
 			Event:      HookEventMessageSent,
 			SessionKey: sessionKey,
 			Platform:   p.Name(),
-			Content:    fullResponse,
+			Content:    hookContent(session, fullResponse),
 		})
 
 		if toolCount > 0 && segmentStart > 0 {
@@ -12378,11 +12416,11 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 
 // sendPermissionPrompt sends a permission prompt with interactive buttons when
 // the platform supports them. Fallback chain: InlineButtonSender → CardSender → plain text.
-func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput string) {
+func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput string, session *Session) {
 	e.hooks.Emit(HookEvent{
 		Event:    HookEventPermissionRequested,
 		Platform: p.Name(),
-		Content:  prompt,
+		Content:  hookContent(session, prompt),
 		Extra:    map[string]any{"tool_name": toolName},
 	})
 
