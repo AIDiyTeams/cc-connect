@@ -508,7 +508,9 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 	// can still upsert per-session overrides on top of the inherited baseline.
 	// Nothing is written into the person's own ~/.codex: such a session passes
 	// Tomako's tools, rules and skills when it starts (appserver_session.go).
-	if codexHome != "" && (subscription == nil || !subscription.own) {
+	// A Claude plan home is claude's alone: Tomako's rules, skills and MCP
+	// servers reach it when the session starts (agent/claudeplan).
+	if codexHome != "" && (subscription == nil || !subscription.own && !subscription.claude()) {
 		sharedSkillsDir := strings.TrimSpace(envValue(extraEnv, "SKILLS_OL_DIR"))
 		if sharedSkillsDir == "" {
 			sharedSkillsDir = strings.TrimSpace(os.Getenv("SKILLS_OL_DIR"))
@@ -718,6 +720,8 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 		opts["local_permission_file"] = m.PermissionFile
 		opts["local_user_codex_home"] = m.UserCodexHome
 		opts["local_subscription_codex"] = m.SubscriptionCodex
+		opts["local_user_claude_home"] = m.UserClaudeHome
+		opts["local_subscription_claude"] = m.SubscriptionClaude
 	}
 	return opts
 }

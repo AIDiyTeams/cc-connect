@@ -228,6 +228,9 @@ func main() {
 		case "web":
 			runWeb(os.Args[2:])
 			return
+		case "claude-app-server":
+			runClaudeAppServer(os.Args[2:])
+			return
 		}
 	}
 

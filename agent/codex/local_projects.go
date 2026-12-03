@@ -95,6 +95,11 @@ type localMachine struct {
 	// found or ships, for conversations on the person's own ChatGPT plan
 	// (see subscription.go). Empty when this computer offers none.
 	SubscriptionCodex string
+	// UserClaudeHome is the person's own claude home (~/.claude) and
+	// SubscriptionClaude Anthropic's unmodified claude the desktop app
+	// downloaded, for conversations on the person's own Claude plan.
+	UserClaudeHome     string
+	SubscriptionClaude string
 }
 
 // parseLocalMachine reads local_machine_name, local_machine_system and
@@ -111,9 +116,12 @@ func parseLocalMachine(opts map[string]any) *localMachine {
 	permissions, _ := opts["local_permission_file"].(string)
 	userCodexHome, _ := opts["local_user_codex_home"].(string)
 	subscriptionCodex, _ := opts["local_subscription_codex"].(string)
+	userClaudeHome, _ := opts["local_user_claude_home"].(string)
+	subscriptionClaude, _ := opts["local_subscription_claude"].(string)
 	return &localMachine{Name: name, System: strings.TrimSpace(system), ComputerControl: control,
 		PermissionFile: strings.TrimSpace(permissions), UserCodexHome: strings.TrimSpace(userCodexHome),
-		SubscriptionCodex: strings.TrimSpace(subscriptionCodex)}
+		SubscriptionCodex: strings.TrimSpace(subscriptionCodex), UserClaudeHome: strings.TrimSpace(userClaudeHome),
+		SubscriptionClaude: strings.TrimSpace(subscriptionClaude)}
 }
 
 var accountHomeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)

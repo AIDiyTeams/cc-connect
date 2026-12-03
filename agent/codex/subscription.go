@@ -35,12 +35,33 @@ import (
 
 var errSubscriptionUnavailable = errors.New("codex: this computer cannot run the person's own subscription")
 
+// A conversation on the person's Claude plan runs Anthropic's unmodified
+// claude behind this same session (agent/claudeplan): the session starts
+// `cc-connect claude-app-server`, which speaks the app-server protocol and
+// drives claude. Its sign-in home is a Tomako one (CLAUDE_CONFIG_DIR) or the
+// person's own ~/.claude, chosen and checked by the desktop app as for Codex.
+
 // subscriptionSession is how a subscription conversation starts on this machine.
 type subscriptionSession struct {
-	binary string // the official Codex binary
-	home   string // its Codex home, where the person signed in
-	model  string
-	own    bool // home is the person's own ~/.codex; nothing is written into it
+	harness string // core.SubscriptionHarnessCodex or core.SubscriptionHarnessClaude
+	binary  string // the official Codex or claude binary
+	home    string // its home, where the person signed in
+	model   string
+	own     bool // home is the person's own ~/.codex or ~/.claude; nothing is written into it
+}
+
+// claude reports whether the session runs on the person's Claude plan.
+func (sub *subscriptionSession) claude() bool {
+	return sub != nil && sub.harness == core.SubscriptionHarnessClaude
+}
+
+// subscriptionClaudeHome is the claude config home the desktop app signs the
+// account into: <machine dir>/subscription/claude/<userID>.
+func (m *localMachine) subscriptionClaudeHome(userID string) string {
+	if m == nil || !filepath.IsAbs(m.PermissionFile) || !accountHomeName.MatchString(userID) {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(m.PermissionFile), "subscription", "claude", userID)
 }
 
 // subscriptionCodexHome is the Codex home the desktop app signs the account
@@ -63,10 +84,13 @@ func (m *localMachine) subscriptionFor(runtime core.SessionRuntime, permissionsP
 	switch {
 	case m == nil || strings.TrimSpace(permissionsProfile) != "":
 		return nil, fmt.Errorf("%w: only a conversation on the person's own computer can", errSubscriptionUnavailable)
-	case runtime.SubscriptionHarness != core.SubscriptionHarnessCodex:
+	case runtime.SubscriptionHarness != core.SubscriptionHarnessCodex && runtime.SubscriptionHarness != core.SubscriptionHarnessClaude:
 		return nil, fmt.Errorf("%w: unsupported harness %q", errSubscriptionUnavailable, runtime.SubscriptionHarness)
 	case runtime.ExecutionModel() == "":
 		return nil, fmt.Errorf("%w: no model was chosen", errSubscriptionUnavailable)
+	}
+	if runtime.SubscriptionHarness == core.SubscriptionHarnessClaude {
+		return m.claudeSubscriptionFor(runtime)
 	}
 	binary := strings.TrimSpace(m.SubscriptionCodex)
 	if !filepath.IsAbs(binary) {
@@ -89,23 +113,60 @@ func (m *localMachine) subscriptionFor(runtime core.SessionRuntime, permissionsP
 		if info, err := os.Stat(own); !filepath.IsAbs(own) || err != nil || !info.IsDir() {
 			return nil, fmt.Errorf("%w: Codex is not signed in on this computer", errSubscriptionUnavailable)
 		}
-		return &subscriptionSession{binary: binary, home: own, model: runtime.ExecutionModel(), own: true}, nil
+		return &subscriptionSession{harness: core.SubscriptionHarnessCodex, binary: binary, home: own, model: runtime.ExecutionModel(), own: true}, nil
 	}
 	// Only whether the person has signed in; the file itself is Codex's.
 	if _, err := os.Lstat(filepath.Join(home, "auth.json")); err != nil {
 		return nil, fmt.Errorf("%w: ChatGPT is not connected in Tomako on this computer", errSubscriptionUnavailable)
 	}
-	return &subscriptionSession{binary: binary, home: home, model: runtime.ExecutionModel()}, nil
+	return &subscriptionSession{harness: core.SubscriptionHarnessCodex, binary: binary, home: home, model: runtime.ExecutionModel()}, nil
+}
+
+// claudeSubscriptionFor is subscriptionFor for the person's Claude plan. claude
+// keeps its sign-in in the keychain, so only the chosen home is checked; the
+// desktop app confirmed the sign-in with `claude auth status` when connecting.
+func (m *localMachine) claudeSubscriptionFor(runtime core.SessionRuntime) (*subscriptionSession, error) {
+	binary := strings.TrimSpace(m.SubscriptionClaude)
+	if !filepath.IsAbs(binary) {
+		return nil, fmt.Errorf("%w: Anthropic's claude is not installed for Tomako", errSubscriptionUnavailable)
+	}
+	if info, err := os.Stat(binary); err != nil || info.IsDir() {
+		return nil, fmt.Errorf("%w: Anthropic's claude is missing at %s", errSubscriptionUnavailable, binary)
+	}
+	home := m.subscriptionClaudeHome(runtime.UserID)
+	if home == "" {
+		return nil, fmt.Errorf("%w: unknown account", errSubscriptionUnavailable)
+	}
+	sub := &subscriptionSession{harness: core.SubscriptionHarnessClaude, binary: binary, home: home, model: runtime.ExecutionModel()}
+	switch signInChoice(home) {
+	case "off":
+		return nil, fmt.Errorf("%w: Claude is disconnected in Tomako on this computer", errSubscriptionUnavailable)
+	case "own":
+		sub.home, sub.own = filepath.Clean(strings.TrimSpace(m.UserClaudeHome)), true
+		if !filepath.IsAbs(sub.home) {
+			return nil, fmt.Errorf("%w: Claude is not signed in on this computer", errSubscriptionUnavailable)
+		}
+		return sub, nil
+	}
+	if info, err := os.Stat(home); err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("%w: Claude is not connected in Tomako on this computer", errSubscriptionUnavailable)
+	}
+	return sub, nil
 }
 
 // forThread keeps an existing conversation on the sign-in it started with: its
 // record is only in that Codex home, and choosing another sign-in is for new
 // conversations. Disconnecting (subscriptionFor) still refuses every turn.
 func (sub *subscriptionSession) forThread(m *localMachine, userID, threadID string) (*subscriptionSession, error) {
+	if sub.claude() {
+		// claude resumes from the home the conversation started in; a changed
+		// sign-in shows as claude's own "no conversation found" error.
+		return sub, nil
+	}
 	if threadID == "" || threadID == core.ContinueSession || findSessionFile(threadID, sub.home) != "" {
 		return sub, nil
 	}
-	other := &subscriptionSession{binary: sub.binary, model: sub.model, own: !sub.own, home: m.subscriptionCodexHome(userID)}
+	other := &subscriptionSession{harness: sub.harness, binary: sub.binary, model: sub.model, own: !sub.own, home: m.subscriptionCodexHome(userID)}
 	if other.own {
 		other.home = filepath.Clean(strings.TrimSpace(m.UserCodexHome))
 	}
@@ -128,6 +189,11 @@ func (m *localMachine) codexSignInChoice(userID string) string {
 	if home == "" {
 		return ""
 	}
+	return signInChoice(home)
+}
+
+// signInChoice reads the choice the desktop app keeps beside a sign-in home.
+func signInChoice(home string) string {
 	data, err := os.ReadFile(home + ".json")
 	if err != nil || len(data) > 1024 {
 		return ""

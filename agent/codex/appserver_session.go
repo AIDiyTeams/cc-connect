@@ -265,6 +265,10 @@ type appServerSession struct {
 	// permission profiles as -c overrides, its rules and skills as instructions.
 	ownHomeArgs  []string
 	ownHomeRules string
+	// claudePlan is Anthropic's claude when the conversation runs on the
+	// person's Claude plan; binary is then this bridge (claude_plan.go).
+	claudePlan    string
+	claudePlanOwn bool
 	// planInstructions: what the conversation shows of the application's
 	// instructions on a subscription (subscription_instructions.go).
 	planInstructions subscriptionInstructions
@@ -331,17 +335,25 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 		binary:                       "codex",
 	}
 	if s.subscription {
-		if machine == nil || strings.TrimSpace(machine.SubscriptionCodex) == "" {
+		claudePlan := startupRuntime[0].SubscriptionHarness == core.SubscriptionHarnessClaude
+		if machine == nil || !claudePlan && strings.TrimSpace(machine.SubscriptionCodex) == "" ||
+			claudePlan && strings.TrimSpace(machine.SubscriptionClaude) == "" {
 			cancel()
 			return nil, errSubscriptionUnavailable
 		}
 		s.binary = strings.TrimSpace(machine.SubscriptionCodex)
+		if claudePlan {
+			if err := s.useClaudePlan(machine); err != nil {
+				cancel()
+				return nil, err
+			}
+		}
 		s.planInstructions.dir = machine.subscriptionInstructionsDir()
 		// A resume below already sends the instructions, which describe the machine.
 		if s.permissionsProfile == "" {
 			s.localMachine, s.localProjectDirs = machine, machine.projectDirs
 		}
-		if own := strings.TrimSpace(machine.UserCodexHome); own != "" && filepath.Clean(own) == filepath.Clean(s.codexHome) {
+		if own := strings.TrimSpace(machine.UserCodexHome); !claudePlan && own != "" && filepath.Clean(own) == filepath.Clean(s.codexHome) {
 			if err := s.prepareOwnHome(); err != nil {
 				cancel()
 				return nil, err
@@ -571,6 +583,7 @@ func (s *appServerSession) prepareOwnHome() error {
 }
 
 func (s *appServerSession) connect(args []string) error {
+	args = s.claudePlanArgs(args)
 	cmd := exec.CommandContext(s.ctx, s.binary, args...)
 	cmd.Dir = s.workDir
 	env := append([]string(nil), s.extraEnv...)

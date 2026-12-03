@@ -44,7 +44,7 @@ func TestSubscriptionForRefusesWhatThisComputerCannotHonour(t *testing.T) {
 		},
 		"other harness": func() (*localMachine, core.SessionRuntime, string) {
 			r := subscriptionRuntime("42")
-			r.SubscriptionHarness = "claude"
+			r.SubscriptionHarness = "gemini"
 			return m, r, ""
 		},
 		"no model": func() (*localMachine, core.SessionRuntime, string) {
