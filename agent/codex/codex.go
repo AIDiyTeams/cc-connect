@@ -704,6 +704,7 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 		opts["local_computer_control"] = m.ComputerControl
 		opts["local_permission_file"] = m.PermissionFile
 		opts["local_user_codex_home"] = m.UserCodexHome
+		opts["local_subscription_codex"] = m.SubscriptionCodex
 	}
 	return opts
 }

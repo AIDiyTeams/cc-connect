@@ -469,3 +469,34 @@ done
 		t.Fatalf("a Tomako subscription home was made: %v", err)
 	}
 }
+
+// Regression: a brand's agent is made from WorkspaceAgentOptions, which once
+// dropped local_subscription_codex, so every plan turn failed with "OpenAI's
+// Codex is not installed for Tomako" although the desktop app had named it.
+func TestWorkspaceAgentOptions_KeepTheOfficialCodexForPlanTurns(t *testing.T) {
+	m, dir := subscriptionMachine(t)
+	forkDir := filepath.Join(dir, "fork")
+	if err := os.MkdirAll(forkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeCodexScript(t, forkDir, "#!/bin/sh\nexit 1\n", "exit 1")
+	t.Setenv("PATH", forkDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	base, err := New(map[string]any{
+		"work_dir": t.TempDir(), "backend": "app_server", "app_server_url": "stdio", "mode": "workspace",
+		"local_machine_name": "Mac", "local_permission_file": m.PermissionFile, "local_subscription_codex": m.SubscriptionCodex,
+		"local_user_codex_home": "/Users/me/.codex",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := base.(*Agent).WorkspaceAgentOptions()
+	opts["work_dir"] = t.TempDir()
+	brand, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := brand.(*Agent).localMachine
+	if got == nil || got.SubscriptionCodex != m.SubscriptionCodex || got.UserCodexHome != "/Users/me/.codex" || got.PermissionFile != m.PermissionFile {
+		t.Fatalf("brand agent's machine = %+v", got)
+	}
+}
