@@ -79,7 +79,7 @@ func TestMessageQueuedBehindATimedOutTurnRunsOnTheNextAgent(t *testing.T) {
 		e.ReceiveMessage(p, &Message{SessionKey: "ledger:room", Platform: "ledger", MessageID: id,
 			UserID: "owner", UserName: "owner", Content: content, ReplyCtx: id})
 	}
-	send("cmsg-timed-out", "hand this to Tato and wait")
+	send("cmsg-timed-out", "hand this to the Social Media Manager and wait")
 	waitUntil(t, "the first turn's time limit", 3*time.Second, func() bool {
 		_, failures := p.of("cmsg-timed-out")
 		return len(failures) > 0
