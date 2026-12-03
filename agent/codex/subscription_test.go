@@ -247,6 +247,20 @@ func TestOwnCodexLoginIsChosenPerAccountAndNeedsTheHome(t *testing.T) {
 	if got, _ := m.subscriptionFor(subscriptionRuntime("42"), ""); got != nil && got.own {
 		t.Fatal("a choice other than own used the person's ~/.codex")
 	}
+	// Disconnected: a sign-in made in Tomako that is still there is not used.
+	tomako := filepath.Join(dir, "subscription", "codex", "42")
+	if err := os.MkdirAll(tomako, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tomako, "auth.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(choice, []byte(`{"home":"off"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.subscriptionFor(subscriptionRuntime("42"), ""); got != nil || !errors.Is(err, errSubscriptionUnavailable) {
+		t.Fatalf("disconnected = %+v, %v", got, err)
+	}
 }
 
 func TestOwnHomeArgsCarryTomakoToolsButNotThePersonsOrAProvider(t *testing.T) {
@@ -498,5 +512,40 @@ func TestWorkspaceAgentOptions_KeepTheOfficialCodexForPlanTurns(t *testing.T) {
 	got := brand.(*Agent).localMachine
 	if got == nil || got.SubscriptionCodex != m.SubscriptionCodex || got.UserCodexHome != "/Users/me/.codex" || got.PermissionFile != m.PermissionFile {
 		t.Fatalf("brand agent's machine = %+v", got)
+	}
+}
+
+// Choosing another sign-in is for new conversations: an existing one continues
+// in the home that holds its record.
+func TestSubscriptionConversationKeepsItsSignInAfterSwitching(t *testing.T) {
+	m, dir := subscriptionMachine(t)
+	m.UserCodexHome = filepath.Join(dir, "dot-codex")
+	tomako := filepath.Join(dir, "subscription", "codex", "42")
+	record := filepath.Join(tomako, "sessions", "2026", "12", "03", "rollout-2026-12-03T14-34-17-thread-old.jsonl")
+	for _, d := range []string{m.UserCodexHome, filepath.Dir(record)} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for file, body := range map[string]string{record: "{}", filepath.Join(tomako, "auth.json"): "{}", tomako + ".json": `{"home":"own"}`} {
+		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chosen, err := m.subscriptionFor(subscriptionRuntime("42"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for thread, want := range map[string]string{"": m.UserCodexHome, "thread-new": m.UserCodexHome, "thread-old": tomako} {
+		got, err := chosen.forThread(m, "42", thread)
+		if err != nil || got.home != want || got.own != (want == m.UserCodexHome) {
+			t.Fatalf("thread %q runs in %+v, %v; want %s", thread, got, err, want)
+		}
+	}
+	if err := os.Remove(filepath.Join(tomako, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := chosen.forThread(m, "42", "thread-old"); got != nil || !errors.Is(err, errSubscriptionUnavailable) {
+		t.Fatalf("signed-out conversation = %+v, %v", got, err)
 	}
 }

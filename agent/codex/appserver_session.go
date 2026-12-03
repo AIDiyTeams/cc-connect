@@ -261,6 +261,9 @@ type appServerSession struct {
 	// permission profiles as -c overrides, its rules and skills as instructions.
 	ownHomeArgs  []string
 	ownHomeRules string
+	// planInstructions: what the conversation shows of the application's
+	// instructions on a subscription (subscription_instructions.go).
+	planInstructions subscriptionInstructions
 	// modelCatalogKind records which startup catalog the process runs with (see modelCatalogFor).
 	modelCatalogKind string
 	// Process-level config cannot change when a later turn updates its model.
@@ -328,6 +331,7 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 			return nil, errSubscriptionUnavailable
 		}
 		s.binary = strings.TrimSpace(machine.SubscriptionCodex)
+		s.planInstructions.dir = machine.subscriptionInstructionsDir()
 		if own := strings.TrimSpace(machine.UserCodexHome); own != "" && filepath.Clean(own) == filepath.Clean(s.codexHome) {
 			if err := s.prepareOwnHome(); err != nil {
 				cancel()
@@ -624,6 +628,10 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 		params := s.threadRequestParams()
 		params["threadId"] = resumeID
 		params["persistExtendedHistory"] = true
+		planText := s.subscriptionInstructionText()
+		if planText != "" {
+			params["developerInstructions"] = planText
+		}
 
 		var resp threadResumeResponse
 		if err := s.request("thread/resume", params, &resp); err != nil {
@@ -644,6 +652,7 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 		s.threadArchiveTools = s.isUserVoiceArchiveRuntime()
 		s.threadVoiceTools = s.isUserVoiceJudgmentRuntime()
 		s.threadTeamTool.Store(s.resumedThreadHasTeamTool(resp.Thread.ID, resp.Thread.Path))
+		s.planInstructions.threadOpened(resp.Thread.ID, planText, true)
 		slog.Info("codex app-server thread resumed", "thread_id", resp.Thread.ID)
 		s.emitLifecycle("agent_thread_ready", time.Since(startedAt))
 		return nil
@@ -651,6 +660,10 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 
 	var resp threadStartResponse
 	params := s.threadRequestParams()
+	planText := s.subscriptionInstructionText()
+	if planText != "" {
+		params["developerInstructions"] = planText
+	}
 	if err := s.request("thread/start", params, &resp); err != nil {
 		return err
 	}
@@ -663,6 +676,7 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	s.threadArchiveTools = s.isUserVoiceArchiveRuntime()
 	s.threadVoiceTools = s.isUserVoiceJudgmentRuntime()
 	s.threadTeamTool.Store(dynamicToolsInclude(params, teamCoordinationToolName))
+	s.planInstructions.threadOpened(resp.Thread.ID, planText, false)
 	slog.Info("codex app-server thread started", "thread_id", resp.Thread.ID)
 	s.emitLifecycle("agent_thread_ready", time.Since(startedAt))
 	return nil
@@ -952,6 +966,9 @@ func (s *appServerSession) Send(prompt string, images []core.ImageAttachment, fi
 	if _, err := s.turnWorkingDir(); err != nil {
 		return err
 	}
+	if err := s.deliverSubscriptionInstructions(threadID); err != nil {
+		return err
+	}
 	turnStartedAt := time.Now()
 	var resp turnStartResponse
 	if err := s.request("turn/start", s.turnStartParams(threadID, input), &resp); err != nil {
@@ -998,6 +1015,9 @@ func (s *appServerSession) turnStartParams(threadID string, input []map[string]a
 		params["effort"] = effort
 	}
 	if collaborationMode := s.turnDeveloperInstructions(); collaborationMode != nil {
+		if s.subscription {
+			collaborationMode = withoutModeInstructions(collaborationMode)
+		}
 		params["collaborationMode"] = collaborationMode
 	}
 	if schema := s.outputSchema(); len(schema) > 0 && !s.isUserVoiceJudgmentRuntime() {
@@ -1239,10 +1259,10 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 			records = filepath.Join(s.codexHome, "sessions")
 		}
 		local = localMachineInstructions(s.localMachine, s.localProjectDirs, workingDir, s.workDir, records)
-	}
 		if s.ownHomeRules != "" {
 			local = strings.TrimRight(s.ownHomeRules+"\n\n"+local, "\n")
 		}
+	}
 	// A desktop machine always describes itself, even on turns where the
 	// application sends no policy of its own.
 	if !s.developerInstructionsManaged && local == "" {
@@ -1323,6 +1343,10 @@ func (s *appServerSession) responsesAPIClientMetadata() map[string]string {
 	s.runtimeMu.RLock()
 	defer s.runtimeMu.RUnlock()
 	runtime := s.runtime
+	// A subscription turn's requests go to OpenAI: no Tomako ids or grants.
+	if s.subscription {
+		return nil
+	}
 	metadata := make(map[string]string, 12)
 	put := func(key, value string) {
 		if value = strings.TrimSpace(value); value != "" {
@@ -1333,10 +1357,6 @@ func (s *appServerSession) responsesAPIClientMetadata() map[string]string {
 	put("tomako.route_policy_id", runtime.RoutePolicyID)
 	if runtime.RoutePolicyVersion > 0 {
 		metadata["tomako.route_policy_version"] = fmt.Sprintf("%d", runtime.RoutePolicyVersion)
-	}
-	// A subscription turn's requests go to OpenAI: no Tomako ids or grants.
-	if s.subscription {
-		return nil
 	}
 	put("tomako.inference_request_id", runtime.InferenceRequestID)
 	put("tomako.route_grant", runtime.RouteGrant)
@@ -3370,6 +3390,9 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		s.stateMu.Unlock()
 
 	case "contextCompaction":
+		if s.subscription {
+			s.planInstructions.compacted(s.CurrentSessionID())
+		}
 		s.emit(core.Event{Type: core.EventToolResult, TraceID: itemID, ToolName: contextCompactionToolName,
 			PublicActivity: contextCompactionPublicActivity("returned")})
 

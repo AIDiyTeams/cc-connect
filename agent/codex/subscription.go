@@ -79,7 +79,10 @@ func (m *localMachine) subscriptionFor(runtime core.SessionRuntime, permissionsP
 	if home == "" {
 		return nil, fmt.Errorf("%w: unknown account", errSubscriptionUnavailable)
 	}
-	if m.usesOwnCodexLogin(runtime.UserID) {
+	switch m.codexSignInChoice(runtime.UserID) {
+	case "off":
+		return nil, fmt.Errorf("%w: ChatGPT is disconnected in Tomako on this computer", errSubscriptionUnavailable)
+	case "own":
 		// Codex may keep this sign-in in the keychain, so only the home itself
 		// is checked; the desktop app confirmed the sign-in when connecting.
 		own := filepath.Clean(strings.TrimSpace(m.UserCodexHome))
@@ -95,22 +98,47 @@ func (m *localMachine) subscriptionFor(runtime core.SessionRuntime, permissionsP
 	return &subscriptionSession{binary: binary, home: home, model: runtime.ExecutionModel()}, nil
 }
 
-// usesOwnCodexLogin reports whether the person chose this computer's existing
-// Codex sign-in: the desktop app writes {"home":"own"} beside the account's
-// subscription home (<userID>.json).
-func (m *localMachine) usesOwnCodexLogin(userID string) bool {
+// forThread keeps an existing conversation on the sign-in it started with: its
+// record is only in that Codex home, and choosing another sign-in is for new
+// conversations. Disconnecting (subscriptionFor) still refuses every turn.
+func (sub *subscriptionSession) forThread(m *localMachine, userID, threadID string) (*subscriptionSession, error) {
+	if threadID == "" || threadID == core.ContinueSession || findSessionFile(threadID, sub.home) != "" {
+		return sub, nil
+	}
+	other := &subscriptionSession{binary: sub.binary, model: sub.model, own: !sub.own, home: m.subscriptionCodexHome(userID)}
+	if other.own {
+		other.home = filepath.Clean(strings.TrimSpace(m.UserCodexHome))
+	}
+	if !filepath.IsAbs(other.home) || findSessionFile(threadID, other.home) == "" {
+		return sub, nil
+	}
+	if !other.own {
+		if _, err := os.Lstat(filepath.Join(other.home, "auth.json")); err != nil {
+			return nil, fmt.Errorf("%w: this conversation uses a ChatGPT sign-in that was disconnected; start a new conversation", errSubscriptionUnavailable)
+		}
+	}
+	return other, nil
+}
+
+// codexSignInChoice is the sign-in the desktop app recorded for the account
+// beside its subscription home (<userID>.json): "own", this computer's existing
+// Codex sign-in; "off", none; otherwise the one made in Tomako.
+func (m *localMachine) codexSignInChoice(userID string) string {
 	home := m.subscriptionCodexHome(userID)
 	if home == "" {
-		return false
+		return ""
 	}
 	data, err := os.ReadFile(home + ".json")
 	if err != nil || len(data) > 1024 {
-		return false
+		return ""
 	}
 	var choice struct {
 		Home string `json:"home"`
 	}
-	return json.Unmarshal(data, &choice) == nil && choice.Home == "own"
+	if json.Unmarshal(data, &choice) != nil {
+		return ""
+	}
+	return choice.Home
 }
 
 // ownHomeArgs are the -c overrides that give a session in the person's own

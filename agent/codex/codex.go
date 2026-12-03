@@ -483,6 +483,9 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 		return nil, subErr
 	}
 	if subscription != nil {
+		if subscription, subErr = subscription.forThread(localMachine, runtime.UserID, sessionID); subErr != nil {
+			return nil, subErr
+		}
 		codexHome, model, baseURL, provName = subscription.home, subscription.model, "", ""
 	}
 	// On a person's own computer every product of an account shares one Codex
