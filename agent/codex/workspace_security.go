@@ -74,7 +74,7 @@ func workspaceSecurityStartupArgs(profile, workDir, scratchDir, brokerPublicDir,
 		// Inheritance grants only the active shared root. Keep visual caches,
 		// examples, platform-facts and public Skill implementation dependencies.
 		for _, relative := range []string{
-			".git", ".github", ".codex", ".agents", "test", "test-fixtures", "docs", "deploy",
+			".git", ".github", ".codex", ".agents", "test", "test-fixtures", "docs", "deploy", "archives",
 			"AGENTS.md", "CONTRIBUTING.md", "tomako-video-generate.test.mjs",
 			"brand-analysis-pipeline.mjs", "onboarding-activation-pipeline.mjs",
 			"scripts/signals-x-search-worker.py", "scripts/__pycache__", "skills/brand-name-finder-kit/scripts/__pycache__",
