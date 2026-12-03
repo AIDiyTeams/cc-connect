@@ -332,6 +332,10 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 		}
 		s.binary = strings.TrimSpace(machine.SubscriptionCodex)
 		s.planInstructions.dir = machine.subscriptionInstructionsDir()
+		// A resume below already sends the instructions, which describe the machine.
+		if s.permissionsProfile == "" {
+			s.localMachine, s.localProjectDirs = machine, machine.projectDirs
+		}
 		if own := strings.TrimSpace(machine.UserCodexHome); own != "" && filepath.Clean(own) == filepath.Clean(s.codexHome) {
 			if err := s.prepareOwnHome(); err != nil {
 				cancel()
@@ -628,6 +632,10 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 		params := s.threadRequestParams()
 		params["threadId"] = resumeID
 		params["persistExtendedHistory"] = true
+		// The instructions say how to reach the team, so they need this first.
+		if s.subscription {
+			s.threadTeamTool.Store(s.resumedThreadHasTeamTool(resumeID, ""))
+		}
 		planText := s.subscriptionInstructionText()
 		if planText != "" {
 			params["developerInstructions"] = planText
@@ -660,6 +668,7 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 
 	var resp threadStartResponse
 	params := s.threadRequestParams()
+	s.threadTeamTool.Store(dynamicToolsInclude(params, teamCoordinationToolName))
 	planText := s.subscriptionInstructionText()
 	if planText != "" {
 		params["developerInstructions"] = planText
@@ -675,7 +684,6 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	s.threadBrandTools = s.isBrandAnalysisRuntime()
 	s.threadArchiveTools = s.isUserVoiceArchiveRuntime()
 	s.threadVoiceTools = s.isUserVoiceJudgmentRuntime()
-	s.threadTeamTool.Store(dynamicToolsInclude(params, teamCoordinationToolName))
 	s.planInstructions.threadOpened(resp.Thread.ID, planText, false)
 	slog.Info("codex app-server thread started", "thread_id", resp.Thread.ID)
 	s.emitLifecycle("agent_thread_ready", time.Since(startedAt))

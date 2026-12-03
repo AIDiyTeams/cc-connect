@@ -79,6 +79,8 @@ func parseLocalProjectDirs(raw any) ([]string, error) {
 // localMachine describes the user's computer when cc-connect runs inside the
 // Tomako desktop app. The app writes these options; a cloud host never does.
 type localMachine struct {
+	// projectDirs are the folders the Agent may change, as the agent was configured.
+	projectDirs     []string
 	Name            string // the computer's name, e.g. "MacBook-Pro"
 	System          string // e.g. "macOS 15.6"
 	ComputerControl bool   // the tomako_desktop_computer MCP server is declared
@@ -403,4 +405,11 @@ func localMachineInstructions(machine *localMachine, dirs []string, workingDir, 
 		b.WriteString("Missing Screen Recording only rules out screenshots: keep going with the app controls. When Accessibility is missing, stop and tell the user what to fix. Never bring an app forward with open -a, osascript activate, shortcuts or clicks as a workaround.")
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func (m *localMachine) withProjectDirs(dirs []string) *localMachine {
+	if m != nil {
+		m.projectDirs = dirs
+	}
+	return m
 }

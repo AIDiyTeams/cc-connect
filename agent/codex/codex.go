@@ -138,7 +138,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		memoryFactTitle:      strings.TrimSpace(memoryFactTitle),
 		memoryInstructions:   memoryInstructions,
 		localProjectDirs:     localProjectDirs,
-		localMachine:         parseLocalMachine(opts),
+		localMachine:         parseLocalMachine(opts).withProjectDirs(localProjectDirs),
 		configEnv:            configEnv,
 		activeIdx:            -1,
 	}, nil
