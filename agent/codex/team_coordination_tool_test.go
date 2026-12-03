@@ -63,7 +63,7 @@ func TestTeamCoordinationToolOfferedOnlyWithTrustedCmoAuthority(t *testing.T) {
 	}
 	schema := teamCoordinationDynamicTool()["inputSchema"].(map[string]any)
 	operation := schema["properties"].(map[string]any)["operation"].(map[string]any)
-	if strings.Join(operation["enum"].([]string), ",") != "context,handoff,status,message,outcome,review,report" ||
+	if strings.Join(operation["enum"].([]string), ",") != "context,handoff,status,message,outcome,review,report,method" ||
 		strings.Join(schema["required"].([]string), ",") != "operation" {
 		t.Fatalf("schema drifted from the documented operations: %#v", schema)
 	}
@@ -97,6 +97,24 @@ func TestTeamCoordinationToolOfferedOnlyWithTrustedCmoAuthority(t *testing.T) {
 	}
 	if missing := teamToolSession(t, ""); dynamicToolsInclude(missing.threadRequestParams(), teamCoordinationToolName) {
 		t.Fatal("team tool offered without the installed helper")
+	}
+}
+
+const testRunID = "mr-0123456789abcdef0123456789abcdef"
+
+func TestTeamCoordinationMethodArgumentsAreChecked(t *testing.T) {
+	for _, arguments := range []map[string]any{
+		{"operation": "method", "methodAction": "publish"},
+		{"operation": "method", "methodAction": "run", "methodId": "business_plan", "requestId": "bp-1"},
+		{"operation": "method", "methodAction": "run", "requestId": "bp-1", "methodInput": map[string]any{"request": "x"}},
+		{"operation": "method", "methodAction": "status", "runId": testPlanID},
+		{"operation": "method", "methodAction": "status", "runId": testRunID, "methodId": "business_plan"},
+		{"operation": "method", "methodAction": "answer", "runId": testRunID, "requestId": "bad id", "methodInput": map[string]any{"keyPoints": "x"}},
+		{"operation": "handoff", "methodAction": "run"},
+	} {
+		if _, _, _, err := teamCoordinationRequest(arguments); err == nil {
+			t.Fatalf("accepted %v", arguments)
+		}
 	}
 }
 
@@ -136,6 +154,15 @@ func TestTeamCoordinationArgumentsMapToTheHelperContract(t *testing.T) {
 			`{"sourceMessageId":"cmsg-user","asks":[{"question":"预算封顶 $2,000？","options":["同意","提高到 $3,000"]}]}`},
 		{"report closing clears decisions", map[string]any{"operation": "report", "sourceMessageId": "cmsg-user", "closing": "四项都齐了。"}, nil,
 			`{"sourceMessageId":"cmsg-user","asks":[],"closing":"四项都齐了。"}`},
+		{"method catalog", map[string]any{"operation": "method", "methodAction": "catalog", "runId": ""}, []string{"catalog"}, ""},
+		{"method run", map[string]any{"operation": "method", "methodAction": "run", "methodId": "business_plan", "requestId": "bp-1",
+			"methodInput": map[string]any{"request": "Seed deck", "sources": []any{map[string]any{"name": "model.xlsx"}}}}, []string{"run"},
+			`{"input":{"request":"Seed deck","sources":[{"name":"model.xlsx"}]},"methodId":"business_plan","requestId":"bp-1"}`},
+		{"method answer", map[string]any{"operation": "method", "methodAction": "answer", "runId": testRunID, "requestId": "a-1",
+			"methodInput": map[string]any{"keyPoints": "Seed USD 3M"}}, []string{"answer", testRunID},
+			`{"answers":{"keyPoints":"Seed USD 3M"},"requestId":"a-1"}`},
+		{"method status", map[string]any{"operation": "method", "methodAction": "status", "runId": testRunID}, []string{"status", testRunID}, ""},
+		{"method stop", map[string]any{"operation": "method", "methodAction": "stop", "runId": testRunID}, []string{"stop", testRunID}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			operation, args, stdin, err := teamCoordinationRequest(tc.arguments)
@@ -468,7 +495,11 @@ func TestTeamToolAcrossThreadStartAndResume(t *testing.T) {
 	rolloutWith := func(tools ...string) string {
 		specs := make([]map[string]any, 0, len(tools))
 		for _, tool := range tools {
-			specs = append(specs, map[string]any{"type": "function", "name": tool, "description": "d", "inputSchema": map[string]any{}})
+			schema := any(map[string]any{})
+			if tool == "current:"+teamCoordinationToolName {
+				tool, schema = teamCoordinationToolName, teamCoordinationDynamicTool()["inputSchema"]
+			}
+			specs = append(specs, map[string]any{"type": "function", "name": tool, "description": "d", "inputSchema": schema})
 		}
 		line, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]any{"id": "thread-old", "dynamic_tools": specs}})
 		path := filepath.Join(t.TempDir(), "rollout-thread-old.jsonl")
@@ -483,7 +514,9 @@ func TestTeamToolAcrossThreadStartAndResume(t *testing.T) {
 		wantFallback            bool
 	}{
 		{"new thread", "", "", true, false},
-		{"resumed thread started with the tool", "thread-old", rolloutWith("tomako_read_web_page", teamCoordinationToolName), false, false},
+		{"resumed thread started with the tool", "thread-old", rolloutWith("tomako_read_web_page", "current:"+teamCoordinationToolName), false, false},
+		// A thread keeps the schema it started with: one without operation=method reaches methods through the helper.
+		{"resumed thread started with the tool before methods", "thread-old", rolloutWith("tomako_read_web_page", teamCoordinationToolName), false, true},
 		{"resumed thread from before the tool", "thread-old", rolloutWith("tomako_read_web_page"), false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
