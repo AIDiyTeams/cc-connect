@@ -749,3 +749,43 @@ process.stdout.write(JSON.stringify({content:{format:"tomako-visual",title:input
 		t.Fatal("a revoked turn can convert")
 	}
 }
+
+func TestVisualAssetHostsAreOnlyTheCanvasImageHosts(t *testing.T) {
+	for _, raw := range []string{"https://static.tomako.ai/brand/logo.png", "https://tomako-public.oss-cn-hongkong.aliyuncs.com/a.png",
+		"https://test.tomako.ai/media/oss/a.png", "https://tomako.ai/media/oss/b/c.webp?x-oss-process=image/resize,w_10"} {
+		if _, ok := visualAssetURL(raw); !ok {
+			t.Fatalf("canvas image host refused: %s", raw)
+		}
+	}
+	for _, raw := range []string{"http://static.tomako.ai/a.png", "https://test.tomako.ai/api/workspaces/w/x", "https://evil.example/a.png",
+		"https://static.tomako.ai:8443/a.png", "https://user@static.tomako.ai/a.png", "https://test.tomako.ai/media/oss/../api/x",
+		"https://tomako.ai.evil.example/media/oss/a.png", "file:///etc/passwd"} {
+		if _, ok := visualAssetURL(raw); ok {
+			t.Fatalf("outside the canvas image hosts: %s", raw)
+		}
+	}
+}
+
+func TestCapabilityBrokerVisualAssetOnlyForDesktopSessions(t *testing.T) {
+	b, _ := brokerFixture(t)
+	call := func(body map[string]any) *httptest.ResponseRecorder {
+		data, _ := json.Marshal(body)
+		w := httptest.NewRecorder()
+		b.serve(w, httptest.NewRequest("POST", "/v1/visual-asset", bytes.NewReader(data)))
+		return w
+	}
+	asset := map[string]any{"revision": b.revision, "url": "https://evil.example/a.png"}
+	if w := call(asset); w.Code != 404 {
+		t.Fatalf("a cloud session must use its own network, got %d", w.Code)
+	}
+	b.direct = true
+	if w := call(asset); w.Code != 403 {
+		t.Fatalf("a host outside the canvas image hosts was fetched: %d", w.Code)
+	}
+	if w := call(map[string]any{"revision": "revoked", "url": "https://static.tomako.ai/a.png"}); w.Code != 403 {
+		t.Fatal("a revoked turn can download")
+	}
+	if w := call(map[string]any{"revision": b.revision, "url": "https://static.tomako.ai/a.png", "headers": map[string]string{"Cookie": "x"}}); w.Code != 400 {
+		t.Fatal("the caller can only name a picture")
+	}
+}

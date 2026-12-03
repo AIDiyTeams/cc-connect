@@ -185,6 +185,10 @@ func (b *capabilityBroker) serve(w http.ResponseWriter, r *http.Request) {
 		b.serveVisualConvert(w, r)
 		return
 	}
+	if r.Method == http.MethodPost && r.URL.RequestURI() == "/v1/visual-asset" && b.direct {
+		b.serveVisualAsset(w, r)
+		return
+	}
 	if r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/portal" {
 		brokerReject(w, http.StatusNotFound)
 		return
@@ -563,4 +567,76 @@ func (b *capabilityBroker) serveVisualConvert(w http.ResponseWriter, r *http.Req
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(stdout.Bytes())
+}
+
+const visualAssetMaxBytes = 20 << 20
+
+// visualAssetURL accepts only the hosts the canvas converter trusts for saved
+// pictures (Skills-OL allowedVisualResource): Tomako's static and OSS hosts and
+// Tomako's own /media/oss/ path.
+func visualAssetURL(raw string) (*url.URL, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Opaque != "" || len(raw) > 4096 {
+		return nil, false
+	}
+	host := strings.ToLower(u.Hostname())
+	switch {
+	case host == "static.tomako.ai" || host == "tomako-public.oss-cn-hongkong.aliyuncs.com":
+		return u, true
+	case (host == "tomako.ai" || strings.HasSuffix(host, ".tomako.ai")) && strings.HasPrefix(u.Path, "/media/oss/") && !strings.Contains(u.Path, ".."):
+		return u, true
+	}
+	return nil, false
+}
+
+// serveVisualAsset downloads a saved canvas picture for a desktop session, whose
+// sandbox has no network of its own (preview, page images and PPTX export draw
+// pictures there). Every redirect must stay on the same hosts.
+func (b *capabilityBroker) serveVisualAsset(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Revision string `json:"revision"`
+		URL      string `json:"url"`
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+	d.DisallowUnknownFields()
+	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF {
+		brokerReject(w, http.StatusBadRequest)
+		return
+	}
+	target, ok := visualAssetURL(input.URL)
+	if !ok {
+		brokerReject(w, http.StatusForbidden)
+		return
+	}
+	b.session.runtimeMu.RLock()
+	revision, alive := b.revision, b.session.alive.Load()
+	b.session.runtimeMu.RUnlock()
+	if !alive || revision == "" || input.Revision != revision {
+		brokerReject(w, http.StatusForbidden)
+		return
+	}
+	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+		if _, ok := visualAssetURL(next.URL.String()); !ok || len(via) >= 5 {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}}
+	request, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target.String(), nil)
+	if err != nil {
+		brokerReject(w, http.StatusBadRequest)
+		return
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		brokerReject(w, http.StatusBadGateway)
+		return
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, visualAssetMaxBytes+1))
+	if err != nil || response.StatusCode != http.StatusOK || len(body) > visualAssetMaxBytes {
+		brokerReject(w, http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	_, _ = w.Write(body)
 }
