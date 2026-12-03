@@ -197,9 +197,13 @@ func TestWebSearchToolOfferedToConversationsOnlyWhenConfigured(t *testing.T) {
 	}
 }
 
-func TestCompetitorDiscoveryReasonsAtHigh(t *testing.T) {
+func TestCompetitorDiscoveryEffort(t *testing.T) {
+	held := "max"
+	if competitorDiscoveryHoldsHigh {
+		held = "high"
+	}
 	for _, c := range []struct{ scene, effort, want string }{
-		{"brand_competitor_discovery", "max", "high"},
+		{"brand_competitor_discovery", "max", held},
 		{"brand_competitor_discovery", "low", "low"},
 		{"brand_analysis", "max", "max"},
 		{"", "max", "max"},
