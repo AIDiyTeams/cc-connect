@@ -25,11 +25,27 @@ func ValidateIsolationKey(key string) error {
 // IsIsolatedWorkspace also prevents adapters from substituting a shared session base.
 func IsIsolatedWorkspace(path, key string) bool {
 	return key != "" && ValidateIsolationKey(key) == nil && filepath.IsAbs(path) &&
-		filepath.Base(path) == key && filepath.Base(filepath.Dir(path)) == "external-conversations"
+		filepath.Base(path) == key && filepath.Base(filepath.Dir(path)) == isolatedWorkspacesDir
 }
 
 func (e *Engine) isolatedWorkspace(runtime SessionRuntime) (string, error) {
-	if err := ValidateIsolationKey(runtime.IsolationKey); err != nil {
+	path, err := e.isolatedWorkspacePath(runtime.IsolationKey)
+	if err != nil {
+		return "", err
+	}
+	if err := makeRealDir(path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// isolatedWorkspacePath returns where an isolation key's workspace belongs and
+// makes its parent, without creating the workspace itself.
+func (e *Engine) isolatedWorkspacePath(key string) (string, error) {
+	if key == "" {
+		return "", fmt.Errorf("missing isolation key")
+	}
+	if err := ValidateIsolationKey(key); err != nil {
 		return "", err
 	}
 	agent, ok := e.agent.(IsolatedSessionAgent)
@@ -41,16 +57,23 @@ func (e *Engine) isolatedWorkspace(runtime SessionRuntime) (string, error) {
 	if err != nil || resolved != base {
 		return "", fmt.Errorf("isolation base must be a real directory")
 	}
-	path := base
-	for _, part := range []string{"external-conversations", runtime.IsolationKey} {
-		path = filepath.Join(path, part)
-		if err := os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
-			return "", err
-		}
-		info, err := os.Lstat(path)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("isolation path must be a real directory")
-		}
+	parent := filepath.Join(base, isolatedWorkspacesDir)
+	if err := makeRealDir(parent); err != nil {
+		return "", err
 	}
-	return path, nil
+	return filepath.Join(parent, key), nil
+}
+
+// isolatedWorkspacesDir holds the workspaces of isolated sessions under base_dir.
+const isolatedWorkspacesDir = "external-conversations"
+
+func makeRealDir(path string) error {
+	if err := os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("isolation path must be a real directory")
+	}
+	return nil
 }

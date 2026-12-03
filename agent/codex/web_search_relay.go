@@ -137,7 +137,11 @@ func (s *appServerSession) relayWebSearch(relayURL, entry, query string, limit i
 	raw, _ := io.ReadAll(io.LimitReader(response.Body, webSearchResponseLimit))
 	var answer webSearchRelayAnswer
 	if response.StatusCode != http.StatusOK || json.Unmarshal(raw, &answer) != nil {
-		slog.Warn("codex: web search relay refused", "status", response.StatusCode, "body", limitRunes(string(raw), 300))
+		body := limitRunes(string(raw), 300)
+		if s.sealed {
+			body = ""
+		}
+		slog.Warn("codex: web search relay refused", "status", response.StatusCode, "body", body)
 		return webSearchLookup{}, errors.New("web search is not available right now")
 	}
 	if answer.Error != "" {

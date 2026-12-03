@@ -230,7 +230,8 @@ func (s *appServerSession) SupportsSessionRuntime(runtime core.SessionRuntime) b
 		model = s.model
 		s.runtimeMu.RUnlock()
 	}
-	return s.isolationKey == runtime.IsolationKey && s.modelCatalogKind == kind && s.startupToolOutputTokens == toolOutputTokensFor(model, kind)
+	return s.isolationKey == runtime.IsolationKey && s.sealed == runtime.Sealed && sameSkillAllowlist(s.skillAllowlist, runtime.SkillAllowlist) &&
+		s.modelCatalogKind == kind && s.startupToolOutputTokens == toolOutputTokensFor(model, kind)
 }
 
 // Codex has no descriptor for any gateway slug, so a model without a catalog runs on

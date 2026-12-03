@@ -567,6 +567,32 @@ type IsolatedSessionAgent interface {
 	SupportsIsolatedSessions() bool
 }
 
+// SealedSessionAgent can run a session whose workspace is encrypted and removed
+// between turns (SessionRuntime.Sealed): everything the session keeps, its own
+// conversation records included, lives in that workspace.
+type SealedSessionAgent interface {
+	IsolatedSessionAgent
+	// SealedWorkspaceContents names what a sealed copy leaves out, as slash
+	// paths or patterns relative to the workspace: skip is made again by the
+	// next start, scratch may be dropped when the session is too large.
+	SealedWorkspaceContents() (skip, scratch []string)
+	// ReleaseSealedWorkspace ends every process working in workspace, returns
+	// once they are gone, and reports the last agent session ID it knows. An
+	// error means a process may still be writing there.
+	ReleaseSealedWorkspace(ctx context.Context, workspace string) (agentSessionID string, err error)
+}
+
+// ErrSessionMaterialUnavailable reports that a session to resume cannot be
+// restored. It must never be answered by starting an empty one.
+var ErrSessionMaterialUnavailable = errors.New("SESSION_MATERIAL_UNAVAILABLE")
+
+// ConversationForgetter removes what an agent on a person's own computer keeps
+// there for one application conversation outside the conversation itself. It
+// must be idempotent; agents elsewhere have nothing to forget.
+type ConversationForgetter interface {
+	ForgetConversation(chatSessionID string) error
+}
+
 // SessionRuntimeCompatibility detects startup-only configuration changes that
 // require recycling a process rather than merely updating its next turn.
 type SessionRuntimeCompatibility interface {

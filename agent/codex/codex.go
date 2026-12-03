@@ -454,6 +454,8 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 		}
 		// Never inherit a configured shared CODEX_HOME or session workspace override.
 		codexHome = filepath.Join(workDir, ".codex")
+	} else if runtime.Sealed {
+		return nil, fmt.Errorf("codex: a sealed session requires an isolated workspace")
 	} else {
 		workDir = resolveSessionWorkDir(workDir, sessionWorkspaceBase, envValue(extraEnv, "CC_SESSION_KEY"))
 	}
@@ -511,11 +513,16 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 		if sharedSkillsDir == "" {
 			sharedSkillsDir = strings.TrimSpace(os.Getenv("SKILLS_OL_DIR"))
 		}
+		grantedSkillsDir := sharedSkillsDir
+		if runtime.SkillAllowlist != nil {
+			// This process is granted single paths by its startup arguments instead.
+			grantedSkillsDir = ""
+		}
 		if subscription != nil {
 			if err := prepareSubscriptionHome(codexHome); err != nil {
 				return nil, err
 			}
-		} else if err := ensureCodexHomeInheritedConfig(codexHome, permissionsProfile, sharedSkillsDir); err != nil {
+		} else if err := ensureCodexHomeInheritedConfig(codexHome, permissionsProfile, grantedSkillsDir); err != nil {
 			if permissionsProfile != "" {
 				return nil, fmt.Errorf("codex: cannot start fenced session: %w", err)
 			}
@@ -548,6 +555,9 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 		}
 	}
 
+	if runtime.SkillAllowlist != nil && (backend != "app_server" || permissionsProfile == "") {
+		return nil, fmt.Errorf("codex: a skill-scoped session requires a fenced workspace")
+	}
 	if backend == "app_server" {
 		session, err := newAppServerSession(ctx, localMachine, appServerURL, workDir, model, reasoningEffort, mode, permissionsProfile, sessionID, baseURL, provName, extraEnv, codexHome, runtime)
 		if err == nil && permissionsProfile == "" {

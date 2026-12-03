@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -19,6 +20,12 @@ import (
 // local network/socket exceptions cannot survive recursive CLI merging. Broker mode requires the Linux proxy's exact UDS relay and
 // read-only child mounts in the matching Codex release.
 func workspaceSecurityStartupArgs(profile, workDir, scratchDir, brokerPublicDir, sharedSkillsDir string, excludedSkills ...string) ([]string, error) {
+	return scopedWorkspaceSecurityArgs(profile, workDir, scratchDir, brokerPublicDir, sharedSkillsDir, skillScope{excluded: excludedSkills})
+}
+
+// scopedWorkspaceSecurityArgs is workspaceSecurityStartupArgs with the part of
+// the shared skill library this process may see.
+func scopedWorkspaceSecurityArgs(profile, workDir, scratchDir, brokerPublicDir, sharedSkillsDir string, skills skillScope) ([]string, error) {
 	profile = strings.TrimSpace(profile)
 	if profile == "" {
 		return nil, nil
@@ -73,6 +80,7 @@ func workspaceSecurityStartupArgs(profile, workDir, scratchDir, brokerPublicDir,
 		// Exact runtime-package exclusions require no per-command tree scan.
 		// Inheritance grants only the active shared root. Keep visual caches,
 		// examples, platform-facts and public Skill implementation dependencies.
+		var neverVisible []string
 		for _, relative := range []string{
 			".git", ".github", ".codex", ".agents", "test", "test-fixtures", "docs", "deploy", "archives",
 			"AGENTS.md", "CONTRIBUTING.md", "tomako-video-generate.test.mjs",
@@ -80,11 +88,42 @@ func workspaceSecurityStartupArgs(profile, workDir, scratchDir, brokerPublicDir,
 			"scripts/signals-x-search-worker.py", "scripts/__pycache__", "skills/brand-name-finder-kit/scripts/__pycache__",
 			"skills/result-writer/scripts/__pycache__",
 		} {
-			filesystemRules += ", " + quote(filepath.Join(sharedSkillsDir, filepath.FromSlash(relative))) + " = " + quote("none")
+			neverVisible = append(neverVisible, filepath.Join(sharedSkillsDir, filepath.FromSlash(relative)))
+		}
+		if skills.allowlisted {
+			// Nothing but the listed paths. An exclusion is stated only where an
+			// allowed path would otherwise show it: everything else is hidden
+			// already, and a mask needs a visible parent to be placed on.
+			filesystemRules += ", " + quote(sharedSkillsDir) + " = " + quote("none")
+			within := func(path string, roots []string) bool {
+				return slices.ContainsFunc(roots, func(root string) bool { return inside(root, path) })
+			}
+			var allowed []string
+			for _, path := range skills.allowed {
+				if !filepath.IsAbs(path) || path == sharedSkillsDir || !inside(sharedSkillsDir, path) || strings.ContainsAny(path, "\r\n\x00") {
+					return nil, fmt.Errorf("codex: allowed skill path must be inside the shared skills directory")
+				}
+				if !within(path, neverVisible) {
+					allowed = append(allowed, path)
+					filesystemRules += ", " + quote(path) + " = " + quote("read")
+				}
+			}
+			for _, path := range neverVisible {
+				if within(path, allowed) {
+					filesystemRules += ", " + quote(path) + " = " + quote("none")
+				}
+			}
+		} else {
+			for _, path := range neverVisible {
+				filesystemRules += ", " + quote(path) + " = " + quote("none")
+			}
 		}
 	}
 	var disabledSkills []string
-	for _, path := range excludedSkills {
+	for _, path := range skills.disabledDocs {
+		disabledSkills = append(disabledSkills, "{ path = "+quote(path)+", enabled = false }")
+	}
+	for _, path := range skills.excluded {
 		if !filepath.IsAbs(path) || sharedSkillsDir == "" || !inside(filepath.Join(sharedSkillsDir, "skills"), path) || filepath.Dir(path) != filepath.Join(sharedSkillsDir, "skills") {
 			return nil, fmt.Errorf("codex: excluded skill must be a direct child of the shared skills directory")
 		}

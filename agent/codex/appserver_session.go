@@ -241,6 +241,10 @@ type appServerSession struct {
 	usage                 *core.UsageReport
 	context               *core.ContextUsage
 	isolationKey          string // immutable startup boundary
+	sealed                bool   // immutable; see sealed_session.go
+	sealedWorkspace       string // the workspace this sealed process is tracked under
+	skillAllowlist        []string
+	exited                chan struct{} // closed once the started process is gone
 	runtime               core.SessionRuntime
 	taskRuntimeEnvFile    string
 	capabilityBroker      *capabilityBroker
@@ -315,6 +319,7 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 		extraEnv:                     append([]string(nil), extraEnv...),
 		codexHome:                    strings.TrimSpace(codexHome),
 		events:                       make(chan core.Event, 128),
+		exited:                       make(chan struct{}),
 		ctx:                          sessionCtx,
 		cancel:                       cancel,
 		pending:                      make(map[int64]chan rpcResponseEnvelope),
@@ -344,6 +349,16 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 		}
 	}
 	s.alive.Store(true)
+	if len(startupRuntime) > 0 {
+		// The scope this process is started with; another scope needs another process.
+		s.sealed = startupRuntime[0].Sealed
+		s.sealedWorkspace = filepath.Clean(workDir)
+		s.skillAllowlist = startupRuntime[0].SkillAllowlist
+		if s.permissionsProfile == "" && (s.sealed || s.skillAllowlist != nil) {
+			cancel()
+			return nil, fmt.Errorf("codex: a sealed or skill-scoped session requires a fenced workspace")
+		}
+	}
 	// Bind a stable, initially empty authority file before the first start or
 	// eager resume. Codex ignores config overrides when resuming a loaded
 	// thread; a second resume cannot add the shell environment after the fact.
@@ -412,7 +427,11 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 	if brokerRequired {
 		scratch := s.prepareConversationScratch(time.Now())
 		if scratch == "" {
-			scratch = filepath.Join(workDir, ".tmp", "tasks", filepath.Base(filepath.Dir(s.taskRuntimeEnvFile)))
+			name := filepath.Base(filepath.Dir(s.taskRuntimeEnvFile))
+			if s.sealed {
+				name = sealedScratchName
+			}
+			scratch = filepath.Join(workDir, ".tmp", "tasks", name)
 			err = prepareConversationScratchDir(scratch, time.Now())
 		}
 		if err == nil {
@@ -421,12 +440,12 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 				sharedDir, err = filepath.EvalSymlinks(sharedDir)
 			}
 			workbench := strings.TrimSpace(s.runtime.ChatSessionID) != ""
-			var excluded []string
+			var skills skillScope
 			if err == nil {
-				excluded, err = workbenchExcludedSkillPaths(sharedDir, workbench)
+				skills, err = skillScopeFor(s.runtime, sharedDir)
 			}
 			if err == nil {
-				s.securityStartupArgs, err = workspaceSecurityStartupArgs(s.permissionsProfile, workDir, scratch, filepath.Dir(s.taskRuntimeEnvFile), sharedDir, excluded...)
+				s.securityStartupArgs, err = scopedWorkspaceSecurityArgs(s.permissionsProfile, workDir, scratch, filepath.Dir(s.taskRuntimeEnvFile), sharedDir, skills)
 				s.workbenchSkillScope = &workbench
 			}
 		}
@@ -515,7 +534,9 @@ func (s *appServerSession) startupArgs() []string {
 		// leading developer message; see prompt_cache.go.
 		args = append(args, "-c", "skills.bundled.enabled=false")
 	}
-	if s.workingMemory {
+	if s.sealed {
+		args = append(args, sealedStartupArgs()...)
+	} else if s.workingMemory {
 		args = append(args, memoryArgs()...)
 	}
 	args = append(args, s.ownHomeArgs...)
@@ -584,6 +605,9 @@ func (s *appServerSession) connect(args []string) error {
 	s.cmd = cmd
 	s.stdin = stdin
 	s.procMu.Unlock()
+	if s.sealed {
+		trackSealedProcess(s)
+	}
 
 	slog.Info("codex app-server session started", "transport", "stdio", "pid", cmd.Process.Pid, "work_dir", s.workDir)
 
@@ -629,6 +653,9 @@ func (s *appServerSession) initialize() error {
 func (s *appServerSession) ensureThread(resumeID string) error {
 	startedAt := time.Now()
 	if resumeID != "" && resumeID != core.ContinueSession {
+		if err := s.checkSealedThread(resumeID); err != nil {
+			return err
+		}
 		params := s.threadRequestParams()
 		params["threadId"] = resumeID
 		params["persistExtendedHistory"] = true
@@ -649,6 +676,9 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 			return fmt.Errorf("codex app-server resume returned empty thread id")
 		}
 		if s.resumedResearchProfileChanged(resp.Thread.ID, resp.Thread.Path) {
+			if s.sealed {
+				return fmt.Errorf("codex: a sealed session's tool profile changed")
+			}
 			// Portal supplies the current conversation/product context. A fresh
 			// thread restores the correct tools without rewriting the old history.
 			slog.Info("codex app-server research profile changed; starting current tool scope", "thread_id", resp.Thread.ID)
@@ -1073,6 +1103,9 @@ func (s *appServerSession) SetSessionRuntime(runtime core.SessionRuntime) error 
 	if runtime.IsolationKey != s.isolationKey {
 		return fmt.Errorf("codex: conversation isolation changed; start a new session")
 	}
+	if runtime.Sealed != s.sealed || !sameSkillAllowlist(runtime.SkillAllowlist, s.skillAllowlist) {
+		return fmt.Errorf("codex: session scope changed; start a new session")
+	}
 
 	if !s.alive.Load() {
 		return fmt.Errorf("session is closed")
@@ -1286,7 +1319,7 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 		policy = imageFramingInstructions + "\n\n" + imageSchedulingInstructions + "\n\n" + policy
 	}
 	if s.runtime.ToolProfile != core.ToolProfilePublicResearch && s.runtime.CmoAPI != "" && !s.threadTeamTool.Load() {
-		policy = teamCoordinationHelperFallback + "\n\n" + policy
+		policy = teamCoordinationHelperFallback(s.localMachine != nil) + "\n\n" + policy
 	}
 	if policy != "" {
 		prefix := defaultModePrefix
@@ -1859,13 +1892,8 @@ func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRa
 		return
 	}
 	if params.Tool == teamCoordinationToolName {
-		call, err := s.prepareTeamCoordination(params.Arguments)
-		if err != nil {
-			s.writeDynamicToolResponse(rawID, false, err.Error())
-			return
-		}
 		go func() {
-			result, err := call.run()
+			result, err := s.runTeamTool(params.CallID, params.Arguments)
 			if err != nil {
 				s.writeDynamicToolResponse(rawID, false, err.Error())
 				return
@@ -2895,6 +2923,9 @@ func (s *appServerSession) Alive() bool {
 func (s *appServerSession) Close() error {
 	s.alive.Store(false)
 	s.capabilityBroker.close()
+	if s.sealed {
+		s.endSealedProcess()
+	}
 	s.runtimeMu.Lock()
 	removeTaskRuntimeEnv(s.taskRuntimeEnvFile)
 	s.taskRuntimeEnvFile = ""
@@ -3008,7 +3039,7 @@ func (s *appServerSession) stderrLoop(r io.Reader) {
 	scanner.Buffer(buf, 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		if line == "" || s.sealed {
 			continue
 		}
 		slog.Debug("codex app-server stderr", "line", line)
@@ -3029,6 +3060,7 @@ func (s *appServerSession) waitLoop() {
 	}
 
 	err := cmd.Wait()
+	close(s.exited)
 	if s.ctx.Err() == nil && err != nil {
 		slog.Warn("codex app-server exited unexpectedly", "error", err)
 		s.emitError(fmt.Errorf("codex app-server exited: %w", err))
