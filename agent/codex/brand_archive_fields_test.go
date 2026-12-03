@@ -72,32 +72,3 @@ func TestBrandEvidenceIncludesCollectedContactIdentityWithoutPrivateFields(t *te
 		t.Fatal("unapproved field exposed")
 	}
 }
-
-func TestLocalProjectFindingsSurviveStageNormalization(t *testing.T) {
-	_, result, err := validateBrandAnalysisStage(map[string]any{
-		"stage": "core", "result": map[string]any{
-			"brandName": "Example", "productType": "SaaS", "platforms": []any{"Web"}, "audience": "Founders",
-			"keyFeatures":       []any{"Create", "Review", "Publish"},
-			"fieldOrigins":      map[string]any{"pricing": "local_project", "keyFeatures": "both", "logo": "website", "audience": "guess"},
-			"localOnlyFeatures": []any{"Publish", "Not listed"},
-			"upcomingFeatures":  []any{"Team seats"},
-			"sourceConflicts": []any{
-				map[string]any{"field": "pricing", "website": "USD 20", "localProject": "USD 29"},
-				map[string]any{"field": "pricing", "website": "USD 20"},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	origins := result["fieldOrigins"].(map[string]any)
-	if len(origins) != 2 || origins["pricing"] != "local_project" || origins["keyFeatures"] != "both" {
-		t.Fatalf("field origins must keep known fields and origins only: %#v", origins)
-	}
-	if local := result["localOnlyFeatures"].([]any); len(local) != 1 || local[0] != "Publish" {
-		t.Fatalf("a local-only feature must be one of keyFeatures: %#v", local)
-	}
-	if result["upcomingFeatures"].([]any)[0] != "Team seats" || len(result["sourceConflicts"].([]any)) != 1 {
-		t.Fatalf("upcoming features or complete conflicts lost: %#v", result)
-	}
-}

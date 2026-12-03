@@ -2329,14 +2329,11 @@ func normalizeCoreBrandAnalysis(result map[string]any) (map[string]any, error) {
 		return nil, fmt.Errorf("core.platforms is required")
 	}
 	clean["platforms"] = stringsToAny(platforms)
-	features := normalizedStringList(result["keyFeatures"], 12, 240)
+	features := normalizedStringList(result["keyFeatures"], 8, 240)
 	if len(features) < 3 {
 		return nil, fmt.Errorf("core.keyFeatures requires at least 3 items")
 	}
 	clean["keyFeatures"] = stringsToAny(features)
-	for key, value := range normalizeLocalProjectFindings(result, features) {
-		clean[key] = value
-	}
 	if categories := normalizedStringList(result["categories"], 4, 80); len(categories) > 0 {
 		clean["categories"] = stringsToAny(categories)
 	}
@@ -2354,71 +2351,6 @@ func normalizeCoreBrandAnalysis(result map[string]any) (map[string]any, error) {
 		return nil, fmt.Errorf("core audience evidence is required")
 	}
 	return clean, nil
-}
-
-// A product may also be described by a project folder on the person's own computer
-// (docs/architecture/local-project-context.md). The model marks what came from it; Portal
-// keeps these marks only when it supplied such a summary to the task.
-func normalizeLocalProjectFindings(result map[string]any, features []string) map[string]any {
-	clean := map[string]any{}
-	origins := stringSet("website", "local_project", "both")
-	fields := stringSet("brandName", "productName", "oneLiner", "description", "productType", "platforms",
-		"categories", "audience", "audienceSegments", "keyFeatures", "positioning", "businessModel", "pricing")
-	if raw, ok := result["fieldOrigins"].(map[string]any); ok {
-		kept := map[string]any{}
-		for field, value := range raw {
-			origin := boundedText(value, 32)
-			if _, known := fields[field]; !known {
-				continue
-			}
-			if _, valid := origins[origin]; valid {
-				kept[field] = origin
-			}
-		}
-		if len(kept) > 0 {
-			clean["fieldOrigins"] = kept
-		}
-	}
-	listed := make(map[string]struct{}, len(features))
-	for _, feature := range features {
-		listed[feature] = struct{}{}
-	}
-	localOnly := make([]string, 0)
-	for _, feature := range normalizedStringList(result["localOnlyFeatures"], 12, 240) {
-		if _, ok := listed[feature]; ok {
-			localOnly = append(localOnly, feature)
-		}
-	}
-	if len(localOnly) > 0 {
-		clean["localOnlyFeatures"] = stringsToAny(localOnly)
-	}
-	if upcoming := normalizedStringList(result["upcomingFeatures"], 12, 240); len(upcoming) > 0 {
-		clean["upcomingFeatures"] = stringsToAny(upcoming)
-	}
-	items, _ := result["sourceConflicts"].([]any)
-	conflicts := make([]any, 0)
-	for _, item := range items {
-		conflict, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		entry := map[string]any{}
-		for _, key := range []string{"field", "website", "localProject"} {
-			if value := boundedText(conflict[key], 500); value != "" {
-				entry[key] = value
-			}
-		}
-		if len(entry) == 3 {
-			conflicts = append(conflicts, entry)
-		}
-		if len(conflicts) == 8 {
-			break
-		}
-	}
-	if len(conflicts) > 0 {
-		clean["sourceConflicts"] = conflicts
-	}
-	return clean
 }
 
 func normalizeAudienceSegments(raw any) []any {
