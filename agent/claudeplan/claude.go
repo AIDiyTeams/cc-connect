@@ -32,6 +32,9 @@ func (s *server) readClaude(out io.Reader) {
 		case "rate_limit_event":
 			info, _ := msg["rate_limit_info"].(map[string]any)
 			noteRateLimit(s.opts.limits, info, time.Now())
+			if status, _ := info["status"].(string); status == "rejected" {
+				s.noteLimitHit()
+			}
 		}
 	}
 }
@@ -76,6 +79,9 @@ func (s *server) current() (string, string) {
 func (s *server) onAssistant(msg map[string]any) {
 	if parent, _ := msg["parent_tool_use_id"].(string); parent != "" {
 		return // a sub-agent's own steps; its result reaches the parent as a tool result
+	}
+	if kind, _ := msg["error"].(string); kind == "rate_limit" {
+		s.noteLimitHit()
 	}
 	message, _ := msg["message"].(map[string]any)
 	if usage, ok := message["usage"].(map[string]any); ok {
@@ -241,7 +247,7 @@ func (s *server) onResult(msg map[string]any) {
 		s.noteUsage(usage)
 	}
 	s.mu.Lock()
-	thread, turn, interrupted := s.thread, s.turn, s.interrupted
+	thread, turn, interrupted, limitHit := s.thread, s.turn, s.interrupted, s.limitHit
 	s.mu.Unlock()
 	if turn == "" {
 		return
@@ -249,7 +255,7 @@ func (s *server) onResult(msg map[string]any) {
 	// The held text is released while the turn is still current, so its items carry the turn's id.
 	defer func() {
 		s.mu.Lock()
-		s.turn, s.interrupted = "", false
+		s.turn, s.interrupted, s.limitHit = "", false, false
 		s.toolItems = map[string]map[string]any{}
 		s.mu.Unlock()
 	}()
@@ -268,6 +274,10 @@ func (s *server) onResult(msg map[string]any) {
 			message = "Claude ended the turn: " + subtype
 		}
 		turnErr = map[string]any{"message": message}
+		if limitHit {
+			// The same kind Codex reports, so the bridge treats both plans alike.
+			turnErr["codexErrorInfo"] = "usageLimitExceeded"
+		}
 		s.releaseText("commentary")
 	default:
 		s.releaseText("final_answer")
@@ -442,4 +452,15 @@ func (s *server) canUseTool(request map[string]any) map[string]any {
 		slog.Warn("claude-app-server: approval did not complete", "tool", name, "error", err)
 	}
 	return map[string]any{"behavior": "deny", "message": "The person declined this step."}
+}
+
+// noteLimitHit records that claude reported the plan's usage limit as reached
+// during the current turn (a rejected rate_limit_event, or an assistant message
+// whose error is rate_limit); a failed result then says so in codexErrorInfo.
+func (s *server) noteLimitHit() {
+	s.mu.Lock()
+	if s.turn != "" {
+		s.limitHit = true
+	}
+	s.mu.Unlock()
 }

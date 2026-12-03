@@ -7023,7 +7023,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						break
 					}
 				}
-				e.failTurn(p, replyCtx, "AGENT_RUNTIME_ERROR", userMsg)
+				e.failTurn(p, replyCtx, turnFailureCode(event.Error), userMsg)
 			}
 			// Only drop queued messages if the agent session is dead.
 			// Some agents (e.g. Codex) emit EventError for per-turn failures

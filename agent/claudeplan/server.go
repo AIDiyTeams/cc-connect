@@ -221,6 +221,7 @@ type server struct {
 	turn         string
 	turnSeq      int
 	interrupted  bool
+	limitHit     bool // claude said this turn hit the plan's usage limit
 	heldText     *heldMessage
 	msgSeq       int
 	toolItems    map[string]map[string]any // tool_use id → started item
@@ -586,7 +587,7 @@ func (s *server) startTurn(params map[string]any) (string, error) {
 	}
 	s.turnSeq++
 	turn := fmt.Sprintf("turn-%d", s.turnSeq)
-	s.turn, s.interrupted, s.heldText, s.usage = turn, false, nil, tokenUsage{}
+	s.turn, s.interrupted, s.limitHit, s.heldText, s.usage = turn, false, false, nil, tokenUsage{}
 	notes := s.pendingNotes
 	s.pendingNotes = nil
 	thread := s.thread

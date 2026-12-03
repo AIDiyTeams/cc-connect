@@ -76,7 +76,8 @@ type turnNotification struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 		Error  *struct {
-			Message string `json:"message"`
+			Message        string          `json:"message"`
+			CodexErrorInfo json.RawMessage `json:"codexErrorInfo"`
 		} `json:"error"`
 	} `json:"turn"`
 }
@@ -95,7 +96,8 @@ type errorNotification struct {
 	TurnID    string `json:"turnId"`
 	WillRetry bool   `json:"willRetry"`
 	Error     *struct {
-		Message string `json:"message"`
+		Message        string          `json:"message"`
+		CodexErrorInfo json.RawMessage `json:"codexErrorInfo"`
 	} `json:"error"`
 }
 
@@ -3180,7 +3182,7 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			var turnErr error
 			switch {
 			case notif.Turn.Error != nil && strings.TrimSpace(notif.Turn.Error.Message) != "":
-				turnErr = fmt.Errorf("codex app-server turn failed: %s", notif.Turn.Error.Message)
+				turnErr = s.turnFailure("codex app-server turn failed", notif.Turn.Error.Message, notif.Turn.Error.CodexErrorInfo)
 			case notif.Turn.Status == "interrupted" && s.endRequestedInterrupt(notif.Turn.ID):
 				s.reportDesktopActivity("turn_ended", false, "")
 				return
@@ -3259,11 +3261,12 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 				return
 			}
 			message := notif.Message
+			var info json.RawMessage
 			if notif.Error != nil {
-				message = notif.Error.Message
+				message, info = notif.Error.Message, notif.Error.CodexErrorInfo
 			}
 			if strings.TrimSpace(message) != "" {
-				failure := fmt.Errorf("codex app-server: %s", message)
+				failure := s.turnFailure("codex app-server", message, info)
 				if notif.TurnID == "" {
 					s.emitError(failure)
 				} else {

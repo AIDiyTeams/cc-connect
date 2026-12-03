@@ -1,6 +1,9 @@
 package core
 
-import "strings"
+import (
+	"errors"
+	"strings"
+)
 
 // A desktop turn can run its model on the person's own subscription (their
 // ChatGPT plan through OpenAI's unmodified Codex, or their Claude plan through
@@ -27,4 +30,21 @@ func (r SessionRuntime) ExecutionModel() string {
 		return strings.TrimSpace(r.SubscriptionModel)
 	}
 	return strings.TrimSpace(r.GatewayModel)
+}
+
+// TurnFailureSubscriptionLimit is the failure code a subscription turn reports
+// when the vendor's own program says the plan's usage limit is reached. Portal
+// then continues the conversation on Tomako credits (bring-your-own-subscription.md
+// section 5.5); every other failure stays AGENT_RUNTIME_ERROR.
+const TurnFailureSubscriptionLimit = "SUBSCRIPTION_LIMIT_REACHED"
+
+// ErrSubscriptionLimitReached marks an agent error as that failure.
+var ErrSubscriptionLimitReached = errors.New("the plan's usage limit is reached")
+
+// turnFailureCode is the code the engine reports for a failed turn.
+func turnFailureCode(err error) string {
+	if errors.Is(err, ErrSubscriptionLimitReached) {
+		return TurnFailureSubscriptionLimit
+	}
+	return "AGENT_RUNTIME_ERROR"
 }
