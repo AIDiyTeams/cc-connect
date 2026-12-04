@@ -51,28 +51,33 @@ process.stdout.write((a.includes('--render=never') ? '[Web page text]\ndirect ' 
 func TestWebReadDirectReadsDoNotQueueBehindBrowserSlots(t *testing.T) {
 	dir := isolateBrowserSlots(t, 2)
 	holdAllBrowserSlots(t, dir, 2)
-	s := webReadTestSession(t, `setTimeout(() => process.stdout.write('[Web page text]\nok'), 300);`)
-	began := time.Now()
+	// Each stub reader waits until four readers run at once; the old two-slot pool never got there.
+	s := webReadTestSession(t, `import fs from 'node:fs';
+const dir = process.env.HOME + '/running'; fs.mkdirSync(dir, {recursive: true}); fs.writeFileSync(dir + '/' + process.pid, '');
+const until = Date.now() + 10000;
+const poll = () => fs.readdirSync(dir).length >= 4 ? process.stdout.write('[Web page text]\nconcurrent')
+  : Date.now() > until ? process.stdout.write('[Web page text]\nalone') : setTimeout(poll, 20);
+poll();`)
+	t.Setenv("HOME", s.workDir)
 	var wg sync.WaitGroup
-	errs := make(chan error, 12)
-	for i := 0; i < 12; i++ {
+	outs := make(chan string, 8)
+	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, err := s.readWebPage(map[string]any{"url": "https://example.com/p" + string(rune('a'+i))})
-			errs <- err
+			out, err := s.readWebPage(map[string]any{"url": "https://example.com/p" + string(rune('a'+i))})
+			if err != nil {
+				t.Errorf("direct read failed while browsers were busy: %v", err)
+			}
+			outs <- out
 		}(i)
 	}
 	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("direct read failed while browsers were busy: %v", err)
+	close(outs)
+	for out := range outs {
+		if !strings.HasSuffix(out, "concurrent") {
+			t.Fatalf("direct reads were serialized: %q", out)
 		}
-	}
-	// Twelve 300ms reads on the old two-slot pool took at least 1.8s.
-	if elapsed := time.Since(began); elapsed > 1500*time.Millisecond {
-		t.Fatalf("direct reads queued: %s", elapsed)
 	}
 	if len(webFetchSlots) != 0 {
 		t.Fatal("direct-read pool leaked")
