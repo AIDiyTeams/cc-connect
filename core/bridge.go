@@ -55,6 +55,8 @@ type BridgeServer struct {
 
 	// outbox holds turn results while their adapter is away (bridge_outbox.go).
 	outbox *bridgeOutbox
+	// handBack keeps running turns' deliveries for TURN_SUSPENDED (bridge_handback.go).
+	handBack *turnHandBack
 	// departed is the last adapter of a platform that went away after it
 	// declared turn_resume: its turns keep running and their results are held
 	// for its return, under the capabilities it declared. Guarded by mu.
@@ -341,6 +343,7 @@ func newBridgeServer(port int, token, path string, corsOrigins []string, insecur
 		engines:                  make(map[string]*bridgeEngineRef),
 		instanceID:               newBridgeInstanceID(),
 		outbox:                   newBridgeOutbox(),
+		handBack:                 newTurnHandBack(),
 		departed:                 make(map[string]*bridgeAdapter),
 	}
 }
@@ -579,6 +582,15 @@ func (bp *BridgePlatform) ReportTurnFailure(
 		"turn_no":     rc.TurnNo,
 		"code":        strings.TrimSpace(failure.Code),
 		"error":       strings.TrimSpace(failure.Message),
+	}
+	// The connected control plane may not be the one that sent the turn: hand
+	// the delivery back so whichever one it is can send it to the next process.
+	// It reaches only a control plane that declared turn_handback, which keeps it
+	// out of its listeners, logs and storage (see forAdapter).
+	if payload["code"] == TurnSuspendedCode {
+		if delivery := bp.server.handBack.delivery(rc.Platform, rc.ReplyCtx); delivery != nil {
+			payload["delivery"] = delivery
+		}
 	}
 	return bp.server.sendToAdapter(rc.Platform, payload)
 }
@@ -1744,7 +1756,7 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 		// execution_profile_v1: an unattended runtime gets no tool that waits on a person.
 		"runtime_capabilities": []string{"interaction_text_v1", "turn_steer_v1", "authority_rotation_v1", "output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1",
 			"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1", turnResumeRuntimeCapability},
-		"instance_id":          bs.instanceID,
+		"instance_id": bs.instanceID,
 	}); err != nil {
 		slog.Debug("bridge: write register ack failed", "error", err)
 		return
@@ -1822,6 +1834,7 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 }
 
 func (a *bridgeAdapter) handleRespondInteraction(raw json.RawMessage) {
+	a.server.refreshHandedBackRuntime(a.platform, raw)
 	var response bridgeRespondInteraction
 	if err := json.Unmarshal(raw, &response); err != nil || response.InteractionID == "" || response.SessionKey == "" {
 		slog.Debug("bridge: invalid respond_interaction payload", "error", err)
@@ -1918,7 +1931,6 @@ func (a *bridgeAdapter) handleMessage(raw json.RawMessage) {
 		slog.Debug("bridge: message missing required fields", "platform", a.platform)
 		return
 	}
-
 	if err := ValidateIsolationKey(m.Runtime.IsolationKey); err != nil {
 		a.sendTurnDispatchRejection(m, "INVALID_ISOLATION", "invalid external conversation scope")
 		return
@@ -1933,6 +1945,15 @@ func (a *bridgeAdapter) handleMessage(raw json.RawMessage) {
 		slog.Warn("bridge: no engine for session", "platform", a.platform, "session_key", m.SessionKey, "project", m.Project)
 		a.sendTurnDispatchRejection(m, "ENGINE_UNAVAILABLE", "no engine is available for this session")
 		return
+	}
+	if a.capabilities["turn_resume"] {
+		// Two control-plane instances that overlap may both send a cut turn
+		// again; the turn already runs here, so the second copy is dropped.
+		if m.Runtime.Resume != nil && a.server.handBack.delivery(a.platform, m.ReplyCtx) != nil {
+			slog.Warn("bridge: duplicate resumed delivery dropped", "platform", a.platform, "reply_ctx", m.ReplyCtx)
+			return
+		}
+		a.server.handBack.keep(a.platform, m.ReplyCtx, raw)
 	}
 
 	msg := &Message{
@@ -2158,6 +2179,8 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 
 	ref := a.server.resolveEngine(ca.SessionKey, ca.Project)
 	if ca.Action == "act:/stop" {
+		// A stopped turn is never handed back for another delivery.
+		a.server.handBack.forget(a.platform, ca.ReplyCtx)
 		// A control plane may send a stop to every host. One that stops a sealed
 		// session, or that does not know the session, has nothing to show for it.
 		sealed := false
@@ -2570,6 +2593,7 @@ func (bs *BridgeServer) holdsFor(platform string) bool {
 // adapter is away or its write fails, and sent when it registers again
 // (bridge_outbox.go); that counts as sent. Other adapters are unchanged.
 func (bs *BridgeServer) sendToAdapter(platform string, msg map[string]any) error {
+	defer bs.handBack.ended(platform, msg)
 	bs.mu.RLock()
 	a, ok := bs.adapters[platform]
 	departed := bs.departed[platform]
@@ -2583,7 +2607,7 @@ func (bs *BridgeServer) sendToAdapter(platform string, msg map[string]any) error
 	if a.capabilities["turn_resume"] && bs.outbox.keepBehindFlush(platform, msg) {
 		return nil
 	}
-	err := writeJSON(a.conn, &a.writeMu, msg)
+	err := writeJSON(a.conn, &a.writeMu, forAdapter(a, msg))
 	if err != nil && a.capabilities["turn_resume"] && bs.outbox.keep(platform, msg) {
 		slog.Warn("bridge: event held for the adapter's return", "platform", platform, "type", msg["type"], "error", err)
 		return nil

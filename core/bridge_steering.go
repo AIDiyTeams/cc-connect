@@ -161,6 +161,7 @@ func (bs *BridgeServer) rotateAuthority(r bridgeRotateAuthority) string {
 }
 
 func (a *bridgeAdapter) handleRotateAuthority(raw []byte) {
+	a.server.refreshHandedBackRuntime(a.platform, raw)
 	var r bridgeRotateAuthority
 	if json.Unmarshal(raw, &r) != nil {
 		return

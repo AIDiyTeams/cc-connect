@@ -201,7 +201,7 @@ func (bs *BridgeServer) flushOutbox(a *bridgeAdapter) {
 			return
 		}
 		for i, item := range held {
-			if err := writeJSON(a.conn, &a.writeMu, item.payload); err != nil {
+			if err := writeJSON(a.conn, &a.writeMu, forAdapter(a, item.payload)); err != nil {
 				bs.outbox.putBack(a.platform, held[i:])
 				slog.Warn("bridge outbox: adapter went away during flush", "platform", a.platform, "remaining", len(held)-i, "error", err)
 				return
