@@ -101,18 +101,71 @@ func (e *Engine) drainableTurnCount() int {
 
 // InterruptPendingTurns reports every turn a shutdown is about to cut, so the
 // adapter can settle it at once instead of waiting for it to go silent.
-// It must run while the platforms are still connected.
+// It must run while the platforms are still connected. An adapter that takes
+// turns back gets them as suspended, to deliver again to the next process;
+// a turn paused on the person, and what waits behind it, stays an interruption
+// because the control plane keeps that question open across the restart.
 func (e *Engine) InterruptPendingTurns(message string) int {
 	turns := e.pendingTurns()
+	paused := e.turnsPausedOnPerson()
 	for _, turn := range turns {
-		e.failTurn(turn.platform, turn.replyCtx, TurnInterruptedByShutdown, message)
+		code := TurnInterruptedByShutdown
+		if _, waiting := paused[turn.replyCtx]; !waiting {
+			code = cutTurnCode(turn.platform, turn.replyCtx)
+		}
+		e.failTurn(turn.platform, turn.replyCtx, code, message)
 	}
 	return len(turns)
 }
 
+// turnsPausedOnPerson returns the reply contexts of turns waiting for the
+// person and of the messages queued behind them.
+func (e *Engine) turnsPausedOnPerson() map[any]struct{} {
+	paused := make(map[any]struct{})
+	e.interactiveMu.Lock()
+	states := make([]*interactiveState, 0, len(e.interactiveStates))
+	for _, state := range e.interactiveStates {
+		states = append(states, state)
+	}
+	e.interactiveMu.Unlock()
+	for _, state := range states {
+		state.mu.Lock()
+		if state.pending != nil {
+			if state.replyCtx != nil {
+				paused[state.replyCtx] = struct{}{}
+			}
+			for _, queued := range state.pendingMessages {
+				if queued.replyCtx != nil {
+					paused[queued.replyCtx] = struct{}{}
+				}
+			}
+		}
+		state.mu.Unlock()
+	}
+	return paused
+}
+
+// handBackMaxDrain is the longest drain during which new turns are handed back.
+const handBackMaxDrain = time.Minute
+
+// handBackWhileDraining returns a new turn to an adapter that delivers it to
+// the next process, so a stopping process takes on no work it would have to
+// cut. Adapters that cannot take turns back keep the earlier behaviour: the
+// turn runs while the process drains.
+func (e *Engine) handBackWhileDraining(p Platform, msg *Message) bool {
+	if msg == nil || msg.Recalled || !e.draining.Load() || !supportsTurnResume(p, msg.ReplyCtx) {
+		return false
+	}
+	slog.Info("draining: new turn handed back for the next process", "msg_id", msg.MessageID, "session", msg.SessionKey)
+	e.failTurn(p, msg.ReplyCtx, TurnSuspendedCode, e.i18n.T(MsgTurnInterruptedByShutdown))
+	return true
+}
+
 // DrainEngines waits until no engine has a pending turn or the timeout passes,
-// then reports the turns that are still pending. Engines keep accepting turns
-// while draining; a turn that cannot finish in time is reported like the rest.
+// then reports the turns that are still pending. During a short drain a new
+// turn from an adapter that takes turns back is handed back at once (see
+// handBackMaxDrain); otherwise new turns run, and a turn that cannot finish in
+// time is reported like the rest.
 func DrainEngines(ctx context.Context, engines []*Engine, timeout time.Duration, poll time.Duration) int {
 	if timeout <= 0 {
 		return 0
@@ -126,6 +179,15 @@ func DrainEngines(ctx context.Context, engines []*Engine, timeout time.Duration,
 			total += e.drainableTurnCount()
 		}
 		return total
+	}
+	// Hand new turns back only when the next process is due soon: with a long
+	// drain the process is replaced only when it ends, and a turn handed back
+	// would wait that long, while running it here loses nothing (a cut turn is
+	// suspended and resumed like the others).
+	if timeout <= handBackMaxDrain {
+		for _, e := range engines {
+			e.draining.Store(true)
+		}
 	}
 	deadline := time.Now().Add(timeout)
 	if n := count(); n > 0 {

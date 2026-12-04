@@ -219,6 +219,9 @@ type SessionRuntime struct {
 	// SealResume says an earlier turn of this session ran somewhere. A host that
 	// holds no sealed copy of it must fail the turn instead of starting anew.
 	SealResume bool `json:"seal_resume,omitempty"`
+	// Resume marks a re-delivery of a turn cut when its process went away
+	// (turn_resume.go). It never comes from message text.
+	Resume *TurnResume `json:"resume,omitempty"`
 	// Sealed is set by the engine, never by a message: this turn belongs to a
 	// sealed session, so no content of it may be kept outside its workspace.
 	Sealed bool `json:"-"`

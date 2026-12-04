@@ -343,7 +343,7 @@ func (e *Engine) openSealedSession(msg *Message, agent SealedSessionAgent, works
 		return nil, nil, nil, err
 	}
 	sealed := workspace + sealedSuffix
-	if msg.Runtime.SealResume {
+	if msg.Runtime.SealResume || resumesFromSealedCopy(msg, sealed, store) {
 		if _, err := os.Lstat(sealed); err != nil {
 			return nil, nil, nil, fmt.Errorf("%w: no sealed copy on this host", ErrSessionMaterialUnavailable)
 		}
@@ -406,6 +406,12 @@ func (e *Engine) closeSealedSession(agent SealedSessionAgent, wsAgent Agent, ses
 		sessions.Save()
 		skip, scratch := agent.SealedWorkspaceContents()
 		err = sealWorkspace(workspace, sealed, key, isolationKey, sealedContents{skip: skip, scratch: scratch})
+		if err == nil {
+			// Recorded only once the copy is in place: a resumed turn may skip its
+			// prompt only when the copy it resumes from holds that prompt.
+			session.RecordSealedTurn()
+			sessions.Save()
+		}
 	}
 	if err != nil {
 		slog.Error("sealed session could not be kept; its copies are removed", "workspace", workspace, "error", err)
