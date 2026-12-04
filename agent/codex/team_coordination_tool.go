@@ -391,6 +391,11 @@ func teamCoordinationRequest(arguments map[string]any) (operation string, args [
 			return "", nil, nil, fmt.Errorf("unsupported argument: %s", key)
 		}
 		if !fields[key] && !emptyToolArgument(value) {
+			// Recording a task is a side note to the work: another operation's field carried over from the
+			// shared schema means nothing here, and failing on it would lose the task.
+			if operation == "task" {
+				continue
+			}
 			return "", nil, nil, fmt.Errorf("%s is not used by operation=%s", key, operation)
 		}
 	}
