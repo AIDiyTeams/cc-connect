@@ -127,7 +127,7 @@ func teamCoordinationDynamicTool() map[string]any {
 		"type": "function", "name": teamCoordinationToolName, "deferLoading": false,
 		"description": "Coordinate this product's AI employees from this conversation. operation=context returns the hired team " +
 			"(each employee's id, kind, title and capabilities), the user source message ids and current handoff receipts. " +
-			"operation=handoff submits one task the user explicitly asked an employee to do and returns a receipt " +
+			"operation=handoff submits one task to the employee who does it best (WHO DOES IT: your call, no need to ask) or the one the user named, and returns a receipt " +
 			"(accepted means queued, not started or finished). operation=status reads a handoff by planId; " +
 			"operation=message sends that handoff's employee the coordinator's own words (note), a later user message (sourceMessageId), or both. " +
 			"operation=outcome reads one outcome that handoff's employee saved (outcomeId as listed for that work) with its readable text, " +
