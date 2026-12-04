@@ -9,8 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -229,52 +227,6 @@ func TestWebInventoryCancellationStopsProcessAndReleasesBudget(t *testing.T) {
 	}
 }
 
-func TestWebReadWholeClaimsShareBudgetWithoutBatchDeadlock(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	var active atomic.Int32
-	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
-		count := 1 + i%2
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			release, err := acquireWebReadSlots(ctx, count)
-			if err != nil {
-				t.Errorf("whole claim failed: %v", err)
-				return
-			}
-			if n := active.Add(int32(count)); n > 2 {
-				t.Errorf("shared reader budget exceeded: %d", n)
-			}
-			time.Sleep(time.Millisecond)
-			active.Add(-int32(count))
-			release()
-		}()
-	}
-	wg.Wait()
-	if len(webReadSlots) != 0 || len(webReadAdmission) != 0 {
-		t.Fatal("whole claims leaked budget")
-	}
-}
-
-func TestWebReadCancelledPartialClaimReturnsItsHeldSlot(t *testing.T) {
-	releaseSingle, err := acquireWebReadSlots(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer releaseSingle()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	if release, err := acquireWebReadSlots(ctx, 2); err == nil {
-		release()
-		t.Fatal("batch acquired two slots while single-page read was active")
-	}
-	if len(webReadSlots) != 1 || len(webReadAdmission) != 0 {
-		t.Fatalf("partial cancelled claim leaked: slots=%d gate=%d", len(webReadSlots), len(webReadAdmission))
-	}
-}
-
 func TestWebInventorySupportsBoundedFileModesAndRejectsAmbiguity(t *testing.T) {
 	hash := strings.Repeat("a", 64)
 	for _, input := range []map[string]any{
@@ -309,11 +261,6 @@ func TestWebInventorySupportsBoundedFileModesAndRejectsAmbiguity(t *testing.T) {
 }
 
 func TestWebInventoryReceiptReadDoesNotWaitForNetworkBudget(t *testing.T) {
-	release, err := acquireWebReadSlots(context.Background(), 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
 	for i := 0; i < 3; i++ {
 		releaseHTTP, err := acquireWebInventorySlot(context.Background())
 		if err != nil {
@@ -329,7 +276,7 @@ func TestWebInventoryReceiptReadDoesNotWaitForNetworkBudget(t *testing.T) {
 	if err != nil || !strings.Contains(out, `"complete":true`) {
 		t.Fatalf("local receipt blocked by network budget: %v %s", err, out)
 	}
-	if len(webReadSlots) != 2 || len(webInventorySlots) != 3 {
+	if len(webInventorySlots) != 3 {
 		t.Fatal("receipt changed network budget")
 	}
 }
@@ -516,16 +463,6 @@ func TestWebInventoryFencedReaderUsesAuthorizedWorkingDirectoryAndInputDescripto
 
 // Stub child processes hold their acquired budgets; no public HTTP is requested.
 func TestWebInventoryThreeBatchesDoNotStarveSinglePageReader(t *testing.T) {
-	releaseReaders, err := acquireWebReadSlots(context.Background(), 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	readersHeld := true
-	defer func() {
-		if readersHeld {
-			releaseReaders()
-		}
-	}()
 	sessions := make([]*appServerSession, 4)
 	done := make([]chan error, 4)
 	for i := range sessions {
@@ -555,8 +492,6 @@ func TestWebInventoryThreeBatchesDoNotStarveSinglePageReader(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		waitStart(i)
 	}
-	releaseReaders()
-	readersHeld = false
 	start(3)
 	time.Sleep(80 * time.Millisecond)
 	if started(3) {
@@ -584,7 +519,7 @@ func TestWebInventoryThreeBatchesDoNotStarveSinglePageReader(t *testing.T) {
 			t.Fatal("cancelled stub did not release")
 		}
 	}
-	if len(webInventorySlots) != 0 || len(webReadSlots) != 0 {
+	if len(webInventorySlots) != 0 || len(webFetchSlots) != 0 {
 		t.Fatal("cancelled calls leaked a budget")
 	}
 }

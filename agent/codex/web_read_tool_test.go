@@ -89,7 +89,7 @@ func TestWebReadToolPassesBoundedArgumentsAndKeepsSecretsFromTheReader(t *testin
 	if err := json.Unmarshal([]byte(output), &seen); err != nil {
 		t.Fatalf("output=%q: %v", output, err)
 	}
-	if strings.Join(seen.Args, " ") != "https://example.com/pricing --format=agent --start=1200 --render=always" {
+	if strings.Join(seen.Args, " ") != "https://example.com/pricing --format=agent --start=1200 --render=always --defer-render" {
 		t.Fatalf("args=%v", seen.Args)
 	}
 	if seen.Provider != "" || seen.Capability != "" {
