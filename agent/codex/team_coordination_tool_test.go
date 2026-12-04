@@ -63,7 +63,7 @@ func TestTeamCoordinationToolOfferedOnlyWithTrustedCmoAuthority(t *testing.T) {
 	}
 	schema := teamCoordinationDynamicTool()["inputSchema"].(map[string]any)
 	operation := schema["properties"].(map[string]any)["operation"].(map[string]any)
-	if strings.Join(operation["enum"].([]string), ",") != "context,handoff,status,message,outcome,review,report,method" ||
+	if strings.Join(operation["enum"].([]string), ",") != "context,handoff,status,message,outcome,review,report,task,method" ||
 		strings.Join(schema["required"].([]string), ",") != "operation" {
 		t.Fatalf("schema drifted from the documented operations: %#v", schema)
 	}
@@ -168,6 +168,10 @@ func TestTeamCoordinationArgumentsMapToTheHelperContract(t *testing.T) {
 			`{"sourceMessageId":"cmsg-user","asks":[{"question":"预算封顶 $2,000？","options":["同意","提高到 $3,000"]}]}`},
 		{"report closing clears decisions", map[string]any{"operation": "report", "sourceMessageId": "cmsg-user", "closing": "四项都齐了。"}, nil,
 			`{"sourceMessageId":"cmsg-user","asks":[],"closing":"四项都齐了。"}`},
+		{"task recorded", map[string]any{"operation": "task", "title": " 找 20 位博主并整理成名单 "}, nil,
+			`{"state":"WORKING","title":"找 20 位博主并整理成名单"}`},
+		{"task waiting for the user", map[string]any{"operation": "task", "taskState": "needs_you", "ask": "放宽到 15 万订阅吗？"}, nil,
+			`{"ask":"放宽到 15 万订阅吗？","state":"NEEDS_YOU"}`},
 		{"method catalog", map[string]any{"operation": "method", "methodAction": "catalog", "runId": ""}, []string{"catalog"}, ""},
 		{"method run", map[string]any{"operation": "method", "methodAction": "run", "methodId": "business_plan", "requestId": "bp-1",
 			"methodInput": map[string]any{"request": "Seed deck", "sources": []any{map[string]any{"name": "model.xlsx"}}}}, []string{"run"},
@@ -239,6 +243,10 @@ func TestTeamCoordinationArgumentsMapToTheHelperContract(t *testing.T) {
 		"count beyond the bound":  {"operation": "review", "planId": testPlanID, "verdict": "accepted", "delivered": float64(9)},
 		"long review note":        {"operation": "review", "planId": testPlanID, "verdict": "returned", "note": strings.Repeat("字", 501)},
 		"report without request":  {"operation": "report", "closing": "Done."},
+		"unknown task state":      {"operation": "task", "title": "t", "taskState": "dismissed"},
+		"ask on a working task":   {"operation": "task", "title": "t", "ask": "?"},
+		"long task title":         {"operation": "task", "title": strings.Repeat("字", 121)},
+		"task on a plan":          {"operation": "task", "title": "t", "planId": testPlanID},
 		"report on a plan":        {"operation": "report", "sourceMessageId": "cmsg-user", "planId": testPlanID},
 		"one-choice decision": {"operation": "report", "sourceMessageId": "cmsg-user",
 			"asks": []any{map[string]any{"question": "Go?", "options": []any{"Yes"}}}},
