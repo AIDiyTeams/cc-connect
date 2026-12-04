@@ -4294,7 +4294,11 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 		case msg.Runtime.Sealed:
 			e.failTurn(p, msg.ReplyCtx, turnFailureAgentStart, e.i18n.T(MsgFailedToStartAgentSession))
 		default:
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
+			// A turn-tracking platform must learn the turn ended; a text reply
+			// would read as the agent's answer, with no cost behind it.
+			e.reportTurnEndedWithoutReply(p, msg.ReplyCtx, turnFailureAgentStart, e.i18n.T(MsgFailedToStartAgentSession), func() {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
+			})
 		}
 		return
 	}
@@ -4963,7 +4967,9 @@ func (e *Engine) startInteractiveAgent(sessionKey string, p Platform, session *S
 	}
 	isResume := startSessionID != ""
 	startAt := time.Now()
-	agentSession, err := startSessionWithRuntime(e.ctx, agent, startSessionID, runtime)
+	agentSession, err := startSessionRetryingInterrupted(e.ctx, sessionKey, func() (AgentSession, error) {
+		return startSessionWithRuntime(e.ctx, agent, startSessionID, runtime)
+	})
 	startElapsed := time.Since(startAt)
 	if err != nil && startSessionID != "" && !runtime.Sealed {
 		// If resume/continue failed, try a fresh session as fallback.
@@ -7042,6 +7048,15 @@ channelClosed:
 	state.eventsNeedResync = true
 	state.mu.Unlock()
 	e.resetKeepingQueuedMessages(sessionKey, state)
+
+	if len(textParts) == 0 {
+		// Nothing reached the platform: a turn-tracking platform would otherwise
+		// wait for a reply until its own timeout.
+		state.mu.Lock()
+		p := state.platform
+		state.mu.Unlock()
+		e.reportTurnEndedWithoutReply(p, replyCtx, turnFailureAgentExited, fmt.Sprintf(e.i18n.T(MsgError), "agent process exited"), nil)
+	}
 
 	if len(textParts) > 0 {
 		state.mu.Lock()
