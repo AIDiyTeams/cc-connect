@@ -46,6 +46,7 @@ const (
 
 	turnFailureMaterialUnavailable = "SESSION_MATERIAL_UNAVAILABLE"
 	turnFailureAgentStart          = "AGENT_START_FAILED"
+	turnFailureAgentExited         = "AGENT_EXITED"
 )
 
 // ValidateSealedRuntime rejects a runtime that asks for sealing without being

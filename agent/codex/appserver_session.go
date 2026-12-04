@@ -245,6 +245,7 @@ type appServerSession struct {
 	sealedWorkspace       string // the workspace this sealed process is tracked under
 	skillAllowlist        []string
 	exited                chan struct{} // closed once the started process is gone
+	stderr                stderrTail    // last stderr lines, reported when startup fails
 	runtime               core.SessionRuntime
 	taskRuntimeEnvFile    string
 	capabilityBroker      *capabilityBroker
@@ -448,6 +449,7 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 
 	initializeStartedAt := time.Now()
 	if err := s.initialize(); err != nil {
+		err = s.startupFailure(err)
 		_ = s.Close()
 		return nil, err
 	}
@@ -2953,6 +2955,7 @@ func (s *appServerSession) stderrLoop(r io.Reader) {
 		if line == "" || s.sealed {
 			continue
 		}
+		s.stderr.add(line)
 		slog.Debug("codex app-server stderr", "line", line)
 	}
 	if err := scanner.Err(); err != nil && s.ctx.Err() == nil {
