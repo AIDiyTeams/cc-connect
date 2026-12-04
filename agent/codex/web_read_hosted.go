@@ -25,7 +25,7 @@ const (
 	webHostedOperation   = "post_firecrawl_scrape"
 	webHostedMaxPriceUSD = 0.02
 	webHostedMaxChars    = 400000
-	webHostedReadChunk   = 100000
+	webHostedReadLimit   = 100 // Portal pages text in fixed 12000-character parts; limit must be 1..100
 	webHostedContractTTL = 10 * time.Minute
 )
 
@@ -202,7 +202,7 @@ func webHostedMarkdown(resultID string, call func(map[string]any) (json.RawMessa
 		offset := 0
 		for text.Len() < webHostedMaxChars {
 			data, err := call(map[string]any{"action": "read", "resultId": resultID, "pointer": pointer,
-				"offset": float64(offset), "limit": float64(webHostedReadChunk)})
+				"offset": float64(offset), "limit": float64(webHostedReadLimit)})
 			if err != nil {
 				break
 			}

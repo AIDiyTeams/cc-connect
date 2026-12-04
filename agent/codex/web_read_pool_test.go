@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -187,7 +188,19 @@ func hostedCrawlerPortal(t *testing.T, s *appServerSession, markdown string) *[]
 		case strings.Contains(r.URL.RawQuery, "metadata"):
 			_, _ = io.WriteString(w, `{"code":0,"data":{"data":{"statusCode":200,"title":"Pricing","url":"https://example.com/pricing"}}}`)
 		default:
-			body, _ := json.Marshal(map[string]any{"code": 0, "data": map[string]any{"data": markdown, "totalChars": len(markdown), "nextOffset": nil, "hasMore": false}})
+			// Portal's text pages: offset in characters, 1 <= limit <= 100, fixed-size parts.
+			offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+			if limit, _ := strconv.Atoi(r.URL.Query().Get("limit")); limit < 1 || limit > 100 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"code":400,"msg":"分页无效"}`)
+				return
+			}
+			end := min(offset+10, len(markdown))
+			var next any
+			if end < len(markdown) {
+				next = end
+			}
+			body, _ := json.Marshal(map[string]any{"code": 0, "data": map[string]any{"data": markdown[offset:end], "totalChars": len(markdown), "nextOffset": next, "hasMore": next != nil}})
 			_, _ = w.Write(body)
 		}
 	})
