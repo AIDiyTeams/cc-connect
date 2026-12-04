@@ -315,6 +315,8 @@ type Engine struct {
 	// the ones it has to cut. See shutdown_drain.go.
 	activeTurnsMu sync.Mutex
 	activeTurns   map[*activeTurn]struct{}
+	// draining is set once a shutdown starts waiting for running turns.
+	draining atomic.Bool
 
 	platformLifecycleMu sync.Mutex
 	platformReady       map[Platform]bool
@@ -2876,6 +2878,9 @@ func (e *Engine) startMessageRecallMonitor(sessionKey string) context.CancelFunc
 }
 
 func (e *Engine) handleMessage(p Platform, msg *Message) {
+	if e.handBackWhileDraining(p, msg) {
+		return
+	}
 	if msg.Runtime.SealKey != "" && !msg.Recalled {
 		e.handleSealedMessage(p, msg)
 		return
@@ -4249,7 +4254,12 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 	turnStart := time.Now()
 
 	e.i18n.DetectAndSet(msg.Content)
-	session.AddHistory("user", msg.Content)
+	// A resumed delivery may continue its thread only once the agent has
+	// reopened that very thread; until then it keeps its original prompt.
+	resumeThread := resumableThread(session, msg)
+	if resumeThread == "" {
+		session.AddHistory("user", msg.Content)
+	}
 	// Persist user message immediately so crashes between user input and
 	// assistant reply don't lose it (the assistant-side Save below depends
 	// on the turn completing without a process crash).
@@ -4353,6 +4363,15 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 		drainEvents(state.agentSession.Events())
 	}
 
+	if resumeThread != "" {
+		if prepareResumedTurn(msg, resumeThread, state.agentSession.CurrentSessionID()) {
+			slog.Info("resumed turn continues its thread", "msg_id", msg.MessageID, "attempt", msg.Runtime.Resume.Attempt, "sealed", msg.Runtime.Sealed)
+		} else {
+			slog.Warn("resumed turn found a different thread; sending its prompt again", "msg_id", msg.MessageID)
+			session.AddHistory("user", msg.Content)
+			sessions.Save()
+		}
+	}
 	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
 
 	sendStart := time.Now()
@@ -4380,7 +4399,7 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 	// EventPermissionRequest while blocked — the event loop must run in parallel.
 	sendDone := make(chan error, 1)
 	go func() {
-		sendDone <- sendWithSessionRuntime(state.agentSession, msg.Runtime, promptContent, msg.Images, msg.Files)
+		sendDone <- sendTurnToAgent(state.agentSession, session, sessions, msg.MessageID, msg.Runtime, promptContent, msg.Images, msg.Files)
 	}()
 
 	e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, msg.Content)
@@ -6877,11 +6896,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 
+				queuedContinues := continueQueuedResume(session, state.agentSession, &queued)
 				queuedPrompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
 
 				nextSend := make(chan error, 1)
 				go func() {
-					nextSend <- sendWithSessionRuntime(state.agentSession, queued.runtime, queuedPrompt, queued.images, queued.files)
+					nextSend <- sendTurnToAgent(state.agentSession, session, sessions, queued.messageID, queued.runtime, queuedPrompt, queued.images, queued.files)
 				}()
 				pendingSend = nextSend
 
@@ -6952,7 +6972,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					e.send(queued.platform, queued.replyCtx, replyContent)
 				}
 
-				session.AddHistory("user", queued.content)
+				if !queuedContinues {
+					session.AddHistory("user", queued.content)
+				}
 				// Persist queued user message immediately (mirror of the
 				// initial AddHistory("user",...) save above).
 				sessions.Save()
@@ -7346,21 +7368,24 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.mu.Unlock()
 
 		e.i18n.DetectAndSet(queued.content)
-		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
 
 		if state.agentSession == nil || !state.agentSession.Alive() {
 			e.failQueuedMessage(queued, fmt.Errorf("agent session ended"))
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
 			return false
 		}
+		queuedContinues := continueQueuedResume(session, state.agentSession, &queued)
+		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
 
 		drainEvents(state.agentSession.Events())
 
-		session.AddHistory("user", queued.content)
+		if !queuedContinues {
+			session.AddHistory("user", queued.content)
+		}
 
 		sendDone := make(chan error, 1)
 		go func() {
-			sendDone <- sendWithSessionRuntime(state.agentSession, queued.runtime, prompt, queued.images, queued.files)
+			sendDone <- sendTurnToAgent(state.agentSession, session, sessions, queued.messageID, queued.runtime, prompt, queued.images, queued.files)
 		}()
 
 		var stopTyping func()

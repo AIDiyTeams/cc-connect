@@ -52,6 +52,13 @@ type BridgeServer struct {
 	// instanceID changes on every process start. Adapters compare it across
 	// reconnects: a new value means turns sent to the old process are gone.
 	instanceID string
+
+	// outbox holds turn results while their adapter is away (bridge_outbox.go).
+	outbox *bridgeOutbox
+	// departed is the last adapter of a platform that went away after it
+	// declared turn_resume: its turns keep running and their results are held
+	// for its return, under the capabilities it declared. Guarded by mu.
+	departed map[string]*bridgeAdapter
 }
 
 type bridgeEngineRef struct {
@@ -333,6 +340,8 @@ func newBridgeServer(port int, token, path string, corsOrigins []string, insecur
 		adapters:                 make(map[string]*bridgeAdapter),
 		engines:                  make(map[string]*bridgeEngineRef),
 		instanceID:               newBridgeInstanceID(),
+		outbox:                   newBridgeOutbox(),
+		departed:                 make(map[string]*bridgeAdapter),
 	}
 }
 
@@ -536,7 +545,7 @@ func (bp *BridgePlatform) ReportTurnDispatchStatus(
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context type %T", replyCtx)
 	}
-	a := bp.server.getAdapter(rc.Platform)
+	a := bp.server.adapterFor(rc.Platform)
 	if a == nil || !a.capabilities["turn_status"] {
 		return ErrNotSupported
 	}
@@ -574,6 +583,17 @@ func (bp *BridgePlatform) ReportTurnFailure(
 	return bp.server.sendToAdapter(rc.Platform, payload)
 }
 
+// SupportsTurnResume reports whether the adapter that owns replyCtx takes a cut
+// turn back for re-delivery (it declared the turn_resume capability).
+func (bp *BridgePlatform) SupportsTurnResume(replyCtx any) bool {
+	rc, ok := replyCtx.(*bridgeReplyCtx)
+	if !ok {
+		return false
+	}
+	a := bp.server.adapterFor(rc.Platform)
+	return a != nil && a.capabilities["turn_resume"]
+}
+
 func (bp *BridgePlatform) ReportInteractionResponseStatus(
 	ctx context.Context,
 	replyCtx any,
@@ -583,7 +603,7 @@ func (bp *BridgePlatform) ReportInteractionResponseStatus(
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context type %T", replyCtx)
 	}
-	a := bp.server.getAdapter(rc.Platform)
+	a := bp.server.adapterFor(rc.Platform)
 	if a == nil || !a.capabilities["interaction_status"] {
 		return ErrNotSupported
 	}
@@ -788,7 +808,7 @@ func (bp *BridgePlatform) ReportUsageReceipt(_ context.Context, replyCtx any, re
 	if !ok {
 		return fmt.Errorf("bridge: usage receipt requires a bridge reply context")
 	}
-	a := bp.server.getAdapter(rc.Platform)
+	a := bp.server.adapterFor(rc.Platform)
 	if a == nil {
 		return fmt.Errorf("bridge: adapter %q not connected", rc.Platform)
 	}
@@ -796,7 +816,7 @@ func (bp *BridgePlatform) ReportUsageReceipt(_ context.Context, replyCtx any, re
 		slog.Debug("bridge: adapter does not record usage receipts", "platform", rc.Platform, "kind", receipt["kind"])
 		return nil
 	}
-	return writeJSON(a.conn, &a.writeMu, map[string]any{
+	return bp.server.sendToAdapter(rc.Platform, map[string]any{
 		"type":        "usage_receipt",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
@@ -1149,7 +1169,7 @@ func (bp *BridgePlatform) SendCard(ctx context.Context, replyCtx any, card *Card
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context")
 	}
-	a := bp.server.getAdapter(rc.Platform)
+	a := bp.server.adapterFor(rc.Platform)
 	if a == nil || !a.capabilities["card"] {
 		return bp.Reply(ctx, replyCtx, card.RenderText())
 	}
@@ -1170,7 +1190,7 @@ func (bp *BridgePlatform) SendWithButtons(ctx context.Context, replyCtx any, con
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context")
 	}
-	a := bp.server.getAdapter(rc.Platform)
+	a := bp.server.adapterFor(rc.Platform)
 	if a == nil || !a.capabilities["buttons"] {
 		return bp.Reply(ctx, replyCtx, content)
 	}
@@ -1188,7 +1208,7 @@ func (bp *BridgePlatform) SendInteraction(ctx context.Context, replyCtx any, req
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context")
 	}
-	a := bp.server.getAdapter(rc.Platform)
+	a := bp.server.adapterFor(rc.Platform)
 	if a == nil || !a.capabilities["interactions"] {
 		return ErrNotSupported
 	}
@@ -1278,7 +1298,7 @@ func (bp *BridgePlatform) CompleteStream(ctx context.Context, replyCtx any, cont
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context")
 	}
-	a := bp.server.getAdapter(rc.Platform)
+	a := bp.server.adapterFor(rc.Platform)
 	if a == nil || !(a.capabilities["preview"] || a.capabilities["token_stream"] || a.capabilities["update_message"]) {
 		return nil
 	}
@@ -1376,7 +1396,13 @@ func replyStreamPayload(rc *bridgeReplyCtx, content string, done bool) map[strin
 func (bs *BridgeServer) sendFinalToAdapter(ctx context.Context, platform string, payload map[string]any) error {
 	a := bs.getAdapter(platform)
 	if a == nil {
+		if bs.holdsFor(platform) && bs.outbox.keep(platform, payload) {
+			return nil
+		}
 		return fmt.Errorf("bridge: adapter %q not connected", platform)
+	}
+	if a.capabilities["turn_resume"] && bs.outbox.keepBehindFlush(platform, payload) {
+		return nil
 	}
 	if !a.writeMu.TryLock() {
 		return fmt.Errorf("bridge: adapter writer busy")
@@ -1511,7 +1537,7 @@ func (bp *BridgePlatform) SendAudio(ctx context.Context, replyCtx any, audio []b
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context")
 	}
-	a := bp.server.getAdapter(rc.Platform)
+	a := bp.server.adapterFor(rc.Platform)
 	if a == nil || !a.capabilities["audio"] {
 		return ErrNotSupported
 	}
@@ -1529,7 +1555,7 @@ func (bp *BridgePlatform) SendVideo(ctx context.Context, replyCtx any, video []b
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context")
 	}
-	a := bp.server.getAdapter(rc.Platform)
+	a := bp.server.adapterFor(rc.Platform)
 	if a == nil || !a.capabilities["video"] {
 		return ErrNotSupported
 	}
@@ -1548,7 +1574,7 @@ func (bp *BridgePlatform) SendImage(ctx context.Context, replyCtx any, img Image
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context")
 	}
-	a := bp.server.getAdapter(rc.Platform)
+	a := bp.server.adapterFor(rc.Platform)
 	if a == nil || !a.capabilities["image"] {
 		return ErrNotSupported
 	}
@@ -1567,7 +1593,7 @@ func (bp *BridgePlatform) SendFile(ctx context.Context, replyCtx any, file FileA
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context")
 	}
-	a := bp.server.getAdapter(rc.Platform)
+	a := bp.server.adapterFor(rc.Platform)
 	if a == nil || !a.capabilities["file"] {
 		return ErrNotSupported
 	}
@@ -1706,6 +1732,9 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 		slog.Info("bridge: replaced existing adapter", "platform", reg.Platform)
 	}
 	bs.adapters[reg.Platform] = adapter
+	delete(bs.departed, reg.Platform)
+	// Live events queue behind held ones until the flush below has sent them.
+	bs.outbox.beginFlush(reg.Platform)
 	bs.mu.Unlock()
 
 	if err := writeJSON(conn, &adapter.writeMu, map[string]any{
@@ -1714,7 +1743,7 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 		// tomako_team_coordination tool, so Portal may name it in the prompt.
 		// execution_profile_v1: an unattended runtime gets no tool that waits on a person.
 		"runtime_capabilities": []string{"interaction_text_v1", "turn_steer_v1", "authority_rotation_v1", "output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1",
-			"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1"},
+			"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1", turnResumeRuntimeCapability},
 		"instance_id":          bs.instanceID,
 	}); err != nil {
 		slog.Debug("bridge: write register ack failed", "error", err)
@@ -1729,11 +1758,15 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 	}
 
 	slog.Info("bridge: adapter registered", "platform", reg.Platform, "capabilities", reg.Capabilities)
+	bs.flushOutbox(adapter)
 
 	defer func() {
 		bs.mu.Lock()
 		if bs.adapters[reg.Platform] == adapter {
 			delete(bs.adapters, reg.Platform)
+			if adapter.capabilities["turn_resume"] {
+				bs.departed[reg.Platform] = adapter
+			}
 		}
 		bs.mu.Unlock()
 		slog.Info("bridge: adapter disconnected", "platform", reg.Platform)
@@ -2002,6 +2035,9 @@ func (a *bridgeAdapter) sendTurnDispatchRejection(m bridgeMessage, code, message
 }
 
 func normalizeSessionRuntime(runtime SessionRuntime) SessionRuntime {
+	if runtime.Resume != nil && runtime.Resume.Attempt < 2 {
+		runtime.Resume = nil
+	}
 	runtime.Scene = boundedOpaqueValue(runtime.Scene, 64)
 	runtime.LogicalModel = boundedOpaqueValue(runtime.LogicalModel, 64)
 	runtime.GatewayModel = boundedOpaqueValue(runtime.GatewayModel, 128)
@@ -2506,14 +2542,53 @@ func (bs *BridgeServer) getAdapter(platform string) *bridgeAdapter {
 	return bs.adapters[platform]
 }
 
+// adapterFor returns platform's adapter, or, while it is away, the departed one
+// that declared turn_resume: senders keep using its capabilities and their
+// events are held for its return.
+func (bs *BridgeServer) adapterFor(platform string) *bridgeAdapter {
+	bs.mu.RLock()
+	defer bs.mu.RUnlock()
+	if a := bs.adapters[platform]; a != nil {
+		return a
+	}
+	return bs.departed[platform]
+}
+
+// holdsFor reports whether events for platform are held while it is away.
+func (bs *BridgeServer) holdsFor(platform string) bool {
+	bs.mu.RLock()
+	defer bs.mu.RUnlock()
+	a := bs.adapters[platform]
+	if a == nil {
+		a = bs.departed[platform]
+	}
+	return a != nil && a.capabilities["turn_resume"]
+}
+
+// sendToAdapter writes msg to platform's adapter. For an adapter that declared
+// turn_resume, an event that settles or delivers a turn is held while the
+// adapter is away or its write fails, and sent when it registers again
+// (bridge_outbox.go); that counts as sent. Other adapters are unchanged.
 func (bs *BridgeServer) sendToAdapter(platform string, msg map[string]any) error {
 	bs.mu.RLock()
 	a, ok := bs.adapters[platform]
+	departed := bs.departed[platform]
 	bs.mu.RUnlock()
 	if !ok {
+		if departed != nil && departed.capabilities["turn_resume"] && bs.outbox.keep(platform, msg) {
+			return nil
+		}
 		return fmt.Errorf("bridge: adapter %q not connected", platform)
 	}
-	return writeJSON(a.conn, &a.writeMu, msg)
+	if a.capabilities["turn_resume"] && bs.outbox.keepBehindFlush(platform, msg) {
+		return nil
+	}
+	err := writeJSON(a.conn, &a.writeMu, msg)
+	if err != nil && a.capabilities["turn_resume"] && bs.outbox.keep(platform, msg) {
+		slog.Warn("bridge: event held for the adapter's return", "platform", platform, "type", msg["type"], "error", err)
+		return nil
+	}
+	return err
 }
 
 func bridgeMetadataStringListContains(metadata map[string]any, key, want string) bool {

@@ -20,11 +20,11 @@ const ContinueSession = "__continue__"
 
 // Session tracks one conversation between a user and the agent.
 type Session struct {
-	ID                  string         `json:"id"`
-	Name                string         `json:"name"`
-	AgentSessionID      string         `json:"agent_session_id"`
-	AgentType           string         `json:"agent_type,omitempty"`
-	PastAgentSessionIDs []string       `json:"past_agent_session_ids,omitempty"`
+	ID                  string   `json:"id"`
+	Name                string   `json:"name"`
+	AgentSessionID      string   `json:"agent_session_id"`
+	AgentType           string   `json:"agent_type,omitempty"`
+	PastAgentSessionIDs []string `json:"past_agent_session_ids,omitempty"`
 	// ActiveProvider is the agent provider name that was active when this
 	// session last took a turn. It is restored before --resume so that a
 	// cc-connect process restart does not silently drop a user's
@@ -41,6 +41,13 @@ type Session struct {
 	// processes an actual incoming user message. It is used by reset_on_idle_mins
 	// so that automated activity cannot prevent idle session rotation.
 	LastUserActivity time.Time `json:"last_user_activity,omitempty"`
+	// SubmittedTurn is the control-plane turn whose prompt the agent's thread
+	// last accepted. A resumed delivery of that turn continues the thread instead
+	// of repeating the prompt (see turn_resume.go).
+	SubmittedTurn string `json:"submitted_turn,omitempty"`
+	// SealedTurn is the submitted turn that the newest sealed copy contains. A
+	// sealed session resumes from that copy, so only it may skip the prompt.
+	SealedTurn string `json:"sealed_turn,omitempty"`
 
 	mu        sync.Mutex `json:"-"`
 	busy      bool       `json:"-"`
@@ -733,6 +740,8 @@ func (sm *SessionManager) snapshotLocked() sessionSnapshot {
 			History:             append([]HistoryEntry(nil), s.History...),
 			CreatedAt:           s.CreatedAt,
 			UpdatedAt:           s.UpdatedAt,
+			SubmittedTurn:       s.SubmittedTurn,
+			SealedTurn:          s.SealedTurn,
 		}
 		s.mu.Unlock()
 	}
