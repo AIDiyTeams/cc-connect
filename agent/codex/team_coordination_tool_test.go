@@ -607,3 +607,26 @@ done
 		})
 	}
 }
+
+// Regression: both 12-04 group C runs put every material file in methodInput.files on the first call, so the user
+// was first asked to send them whole. The contract says key points are the default and whole files the exception.
+func TestTeamCoordinationMethodInputDefaultsToKeyPointsNotWholeFiles(t *testing.T) {
+	tool := teamCoordinationDynamicTool()
+	description := tool["description"].(string)
+	for _, want := range []string{
+		"send only key points by default, even when the user's files are at hand",
+		"methodInput.files, a whole document, is the exception: only when key points cannot carry what is needed",
+	} {
+		if !strings.Contains(description, want) {
+			t.Fatalf("tool description lacks %q", want)
+		}
+	}
+	if strings.Contains(description, "A whole document goes in files by path") {
+		t.Fatal("tool description still offers whole files as an ordinary way to send material")
+	}
+	input := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)["methodInput"].(map[string]any)
+	files := input["properties"].(map[string]any)["files"].(map[string]any)["description"].(string)
+	if !strings.HasPrefix(files, "Empty by default.") || !strings.Contains(files, "only when key points cannot carry") {
+		t.Fatalf("methodInput.files does not say it is empty by default: %q", files)
+	}
+}
