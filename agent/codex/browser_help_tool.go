@@ -44,12 +44,12 @@ func browserHelpDynamicTool() map[string]any {
 				"sites": map[string]any{"type": "array", "minItems": 1, "maxItems": browserHelpMaxSites, "items": text(120, "A website or service, e.g. its domain."),
 					"description": "Required for sign_in or take_over. Omit for connect_local_chrome, which pairs the browser itself."},
 				"browser": map[string]any{"type": "string", "enum": []string{"local-chrome", "cloud"}, "description": "Where the user does the step; respect their selected path and keep this conversation's browser."},
-				"message": text(300, "One or two sentences to the user, in the user's language, describing things as they are: only the step the user needs to do and what it unlocks in their request. Do not claim pages are already opened or accounts are signed in: the system opens local sign-in sites and the card displays each actual page receipt separately."),
+				"message": text(300, "One short sentence in the user's language. State the step and, only if needed, what it unlocks. Omit greetings, alternatives and instructions for pressing the button. Do not claim pages are already opened or accounts are signed in: the system opens local sign-in sites and the card displays each actual page receipt separately."),
 			}},
 	}
 }
 
-// browserHelpRequest validates the call and turns it into one question with two answers.
+// browserHelpRequest validates the call and provides the receipt for the single guided step.
 func browserHelpRequest(arguments map[string]any) (core.InteractionUserAction, core.UserQuestion, error) {
 	action := core.InteractionUserAction{
 		Kind:    strings.TrimSpace(stringArg(arguments["kind"])),
@@ -101,9 +101,9 @@ func browserHelpRequest(arguments map[string]any) (core.InteractionUserAction, c
 	if message == "" || len([]rune(message)) > 300 {
 		return action, core.UserQuestion{}, fmt.Errorf("message is required and must be at most 300 characters")
 	}
-	done, decline, header := "Done, continue", "Not now, deliver what you have", "Browser"
+	done, header := "Done, continue", "Browser"
 	if containsHan(message) {
-		done, decline, header = "已完成，请继续", "先不做，按现有材料交付", "需要你操作"
+		done, header = "已完成，请继续", "需要你操作"
 	}
 	question := core.UserQuestion{
 		ID:       "browser_help",
@@ -111,7 +111,6 @@ func browserHelpRequest(arguments map[string]any) (core.InteractionUserAction, c
 		Question: message,
 		Options: []core.UserQuestionOption{
 			{ID: browserHelpDoneID, Label: done},
-			{ID: browserHelpDeclineID, Label: decline},
 		},
 	}
 	return action, question, nil
@@ -147,10 +146,10 @@ func browserHelpResult(question core.UserQuestion, result core.PermissionResult)
 	case answer == "" || answer == "__tomako_skipped__":
 		payload["status"] = "skipped"
 		payload["next"] = "The user skipped this. Continue without the step: deliver what you can and say which requirement is not met."
-	case answer == browserHelpDoneID || answer == question.Options[0].Label:
+	case answer == browserHelpDoneID || (len(question.Options) > 0 && answer == question.Options[0].Label):
 		payload["status"] = "user_reported_done"
 		payload["next"] = "The user says the step is done. Verify before relying on it: check browser status and read the target page (signed in, connected, no longer under the user's control). If it is not, say what you saw and ask again only if the request still needs it."
-	case answer == browserHelpDeclineID || answer == question.Options[1].Label:
+	case answer == browserHelpDeclineID || (len(question.Options) > 1 && answer == question.Options[1].Label):
 		payload["status"] = "declined"
 		payload["next"] = "Continue without the step: deliver what you can and say which requirement is not met; do not present substitutes as meeting it."
 	default:
@@ -193,7 +192,7 @@ func (s *appServerSession) handleBrowserHelpToolCall(rawID json.RawMessage, call
 		UserAction:   &action,
 		NonBlocking:  true,
 	})
-	s.writeDynamicToolResponse(rawID, true, `{"status":"shown","next":"The card stays in the conversation while you keep working on what does not need this step. The user's answer reaches you as a message when they finish; if this turn has ended by then, a new turn continues from it. Do not wait or poll for it: finish the other parts, and if nothing else is left, end the turn by saying what you will do once the step is done."}`)
+	s.writeDynamicToolResponse(rawID, true, `{"status":"shown","next":"The conversation already shows your instruction and one action button. Do not repeat either or suggest alternatives in your response. Keep working on independent tasks. The user's answer reaches you as a message when they finish; if this turn has ended by then, a new turn continues from it. Do not wait or poll for it: finish the other parts, and end the turn when there is no independent work left."}`)
 }
 
 type browserHelpShown struct {

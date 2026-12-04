@@ -735,7 +735,7 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 	// The same conversations can ask the user for a browser step only they can do; see browser_help_tool.go.
 	if s.browserHelpToolAvailable() {
 		tools, _ := params["dynamicTools"].([]map[string]any)
-		params["dynamicTools"] = append(tools, browserHelpDynamicTool())
+		params["dynamicTools"] = append(tools, browserHelpDynamicTool(), userActionDynamicTool(s.localMachine != nil))
 	}
 	// Turns that carry CMO authority coordinate the team; see team_coordination_tool.go.
 	if s.teamCoordinationToolAvailable() {
@@ -1207,6 +1207,7 @@ func (s *appServerSession) SupportsDeveloperInstructions() bool { return true }
 const defaultModePrefix = "You are in Default mode. The following current application instructions replace earlier application instructions in this collaboration-mode block and remain in effect until replaced by later collaboration instructions.\n\n"
 
 func (s *appServerSession) turnDeveloperInstructions() map[string]any {
+	workbenchReply := !s.publicResearch() && !s.isBrandAnalysisRuntime() && !s.isUserVoiceArchiveRuntime() && !s.isUserVoiceJudgmentRuntime()
 	s.runtimeMu.RLock()
 	defer s.runtimeMu.RUnlock()
 	local := ""
@@ -1237,6 +1238,12 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 	}
 	if s.runtime.ToolProfile != core.ToolProfilePublicResearch && s.runtime.CmoAPI != "" && !s.threadTeamTool.Load() {
 		policy = teamCoordinationHelperFallback(s.localMachine != nil) + "\n\n" + policy
+	}
+	if workbenchReply && policy != "" {
+		chat := strings.TrimSpace(s.runtime.ChatSessionID) != ""
+		if chat && !s.runtime.Unattended() {
+			policy = userHandoffInstructions + "\n\n" + policy
+		}
 	}
 	if policy != "" {
 		prefix := defaultModePrefix
@@ -1745,6 +1752,14 @@ func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRa
 			return
 		}
 		s.handleFormToolCall(rawID, params.CallID, params.Arguments)
+		return
+	}
+	if params.Tool == userActionToolName {
+		if !s.browserHelpToolAvailable() {
+			s.writeDynamicToolResponse(rawID, false, "user steps require an attended conversation")
+			return
+		}
+		s.handleUserAction(rawID, params.CallID, params.Arguments)
 		return
 	}
 	if params.Tool == browserHelpToolName {
@@ -3404,7 +3419,7 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		if tool == "search_reddit_archive" {
 			publicResult = archiveExecutionReceipt(result)
 		}
-		if tool == formToolName {
+		if tool == formToolName || tool == userActionToolName {
 			// The answers are the user's own input; the trace records only that the form returned.
 			publicResult = "form returned"
 		}

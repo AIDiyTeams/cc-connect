@@ -21,7 +21,7 @@ func TestBrowserHelpRequest_BuildsOneQuestionWithTheStep(t *testing.T) {
 	if action.Kind != "sign_in" || action.Site != "kittl.com" || action.Browser != "local-chrome" || action.Sites != nil {
 		t.Fatalf("action = %+v", action)
 	}
-	if question.ID != "browser_help" || len(question.Options) != 2 || question.Options[0].Label != "已完成，请继续" {
+	if question.ID != "browser_help" || len(question.Options) != 1 || question.Options[0].Label != "已完成，请继续" {
 		t.Fatalf("question = %+v", question)
 	}
 	_, english, _ := browserHelpRequest(map[string]any{"kind": "take_over", "site": "x.com", "browser": "cloud", "message": "Please enter the code."})

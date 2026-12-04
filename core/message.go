@@ -342,6 +342,7 @@ const (
 // A question with InputType set is one field of a form rather than a choice
 // card: it can take free text, a number, a date or a URL, and may be optional.
 type UserQuestion struct {
+	Action      *QuestionAction      `json:"action,omitempty"`
 	ID          string               `json:"id,omitempty"`
 	Question    string               `json:"question"`
 	Header      string               `json:"header"`
@@ -355,6 +356,17 @@ type UserQuestion struct {
 	Max         *float64             `json:"max,omitempty"`
 	MaxLength   int                  `json:"maxLength,omitempty"`
 	AllowOther  bool                 `json:"allowOther,omitempty"`
+}
+
+// QuestionAction is a destination the person can open before answering the question.
+// Opening a destination never answers the question or authorizes further work.
+type QuestionAction struct {
+	ID    string `json:"id,omitempty"`
+	Kind  string `json:"kind"`
+	Value string `json:"value,omitempty"`
+	// Purpose says what the person does at a browser page (sign_in, verify, confirm, review
+	// or other), so the app can label its button; the app owns the wording.
+	Purpose string `json:"purpose,omitempty"`
 }
 
 // InteractionUserAction names a browser step only the user can do, so the app can

@@ -51,7 +51,7 @@ func formDynamicTool() map[string]any {
 			"maxLength":   map[string]any{"type": "integer", "minimum": 1, "maximum": 4000},
 		}}
 	return map[string]any{"type": "function", "name": formToolName, "deferLoading": false,
-		"description": "Show the user a small form in the conversation and wait for their answers. Use it when a task needs several specific facts only the user can provide (for example figures for a business plan or missing ordinary profile fields on a website). Ask only for missing facts, not values already available in the conversation or page. For browser work, inspect the page first, include browser with its current path and site, and gather ordinary text, numbers, dates or fixed choices together. The form offers the existing browser takeover entry. These answers are saved in the conversation and returned to you: never request passwords, verification codes, payment details or other secrets, or describe this as private/hidden from the Agent. Use tomako_request_browser_help for those steps and for uploads to external websites, CAPTCHA, signing, or complex interactive controls. Each form field also accepts images or files supplied as evidence; inspect returned attachments with image/file tools before interpreting them. Mark as required only what blocks the work. The result lists each submitted value and which fields were skipped; never invent a value for a skipped field. Do not use it for a single yes/no or choice question.",
+		"description": "Show the user a small form in the conversation and wait for their answers. Use it when a task needs several specific facts only the user can provide (for example figures for a business plan or missing ordinary profile fields on a website). Use a form only for essential information that cannot be inferred or obtained from authorized sources and would change the work. Never present a known next action as a form or add a skip choice; use the matching action tool. For browser work, inspect the page first, include browser with its current path and site, and gather ordinary text, numbers, dates or fixed choices together. The form offers the existing browser takeover entry. These answers are saved in the conversation and returned to you: never request passwords, verification codes, payment details or other secrets, or describe this as private/hidden from the Agent. Use tomako_request_browser_help for those steps and for uploads to external websites, CAPTCHA, signing, or complex interactive controls. Each form field also accepts images or files supplied as evidence; inspect returned attachments with image/file tools before interpreting them. Mark as required only what blocks the work. The result lists each submitted value and which fields were skipped; never invent a value for a skipped field. Do not use it for a single yes/no or choice question.",
 		"inputSchema": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"title", "fields", "browser"},
 			"properties": map[string]any{
 				"title":       text(80),
@@ -266,31 +266,35 @@ func (s *appServerSession) handleFormToolCall(rawID json.RawMessage, callID stri
 		s.writeDynamicToolResponse(rawID, false, err.Error())
 		return
 	}
-	requestID := "form-" + strings.TrimSpace(callID)
-	if requestID == "form-" {
-		requestID = fmt.Sprintf("form-%s", strings.Trim(string(rawID), `"`))
-	}
-	ch := make(chan core.PermissionResult, 1)
-	s.approvalsMu.Lock()
-	s.pendingApprovals[requestID] = ch
-	s.approvalsMu.Unlock()
-
 	rawInput := map[string]any{"form": form, "questions": questions}
 	if action != nil {
 		rawInput["userAction"] = action
 	}
-	s.flushPendingAsThinking()
-	s.emit(core.Event{
+	s.waitForCardAnswer(rawID, callID, "form", core.Event{
 		Type:         core.EventPermissionRequest,
-		RequestID:    requestID,
 		ToolName:     "AskUserQuestion",
 		ToolInput:    form.Title,
 		ToolInputRaw: rawInput,
 		Questions:    questions,
 		Form:         &form,
 		UserAction:   action,
+	}, func(result core.PermissionResult) (string, bool) {
+		return browserFormToolResult(questions, result, action)
 	})
+}
 
+func (s *appServerSession) waitForCardAnswer(rawID json.RawMessage, callID, prefix string, event core.Event, render func(core.PermissionResult) (string, bool)) {
+	requestID := prefix + "-" + strings.TrimSpace(callID)
+	if strings.TrimSpace(callID) == "" {
+		requestID = fmt.Sprintf("%s-%s", prefix, strings.Trim(string(rawID), `"`))
+	}
+	ch := make(chan core.PermissionResult, 1)
+	s.approvalsMu.Lock()
+	s.pendingApprovals[requestID] = ch
+	s.approvalsMu.Unlock()
+	event.RequestID = requestID
+	s.flushPendingAsThinking()
+	s.emit(event)
 	go func() {
 		var result core.PermissionResult
 		select {
@@ -301,7 +305,7 @@ func (s *appServerSession) handleFormToolCall(rawID json.RawMessage, callID stri
 		s.approvalsMu.Lock()
 		delete(s.pendingApprovals, requestID)
 		s.approvalsMu.Unlock()
-		text, success := browserFormToolResult(questions, result, action)
+		text, success := render(result)
 		s.writeDynamicToolResponse(rawID, success, text)
 	}()
 }
