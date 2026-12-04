@@ -87,19 +87,39 @@ func TestSendTurnToAgent_MarksOnlyAcceptedPrompts(t *testing.T) {
 	session := sessions.GetOrCreateActive("bridge:user")
 
 	failing := &resumeTestAgentSession{err: errors.New("turn/start refused")}
-	if err := sendTurnToAgent(failing, session, sessions, "cmsg-1", SessionRuntime{}, "hi", nil, nil); err == nil {
+	if err := sendTurnToAgent(failing, "codex", session, sessions, "cmsg-1", SessionRuntime{}, "hi", nil, nil); err == nil {
 		t.Fatal("expected the send error")
 	}
 	if session.SubmittedTurn != "" {
 		t.Fatalf("a refused prompt must not count as accepted, got %q", session.SubmittedTurn)
 	}
 
-	if err := sendTurnToAgent(&resumeTestAgentSession{}, session, sessions, "cmsg-1", SessionRuntime{}, "hi", nil, nil); err != nil {
+	if err := sendTurnToAgent(&resumeTestAgentSession{}, "codex", session, sessions, "cmsg-1", SessionRuntime{}, "hi", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	reloaded := NewSessionManager(store).GetOrCreateActive("bridge:user")
 	if reloaded.SubmittedTurn != "cmsg-1" {
 		t.Fatalf("the accepted turn must survive a restart, got %q", reloaded.SubmittedTurn)
+	}
+	// A new session's first turn: the thread it just opened is stored with the
+	// turn, so a restart before the turn ends still continues that thread.
+	if reloaded.GetAgentSessionID() != "stub-session" {
+		t.Fatalf("the thread that accepted the turn must survive a restart, got %q", reloaded.GetAgentSessionID())
+	}
+	if !reloaded.continuesThread("cmsg-1", false) {
+		t.Fatal("a first turn cut midway must continue its thread")
+	}
+}
+
+func TestSendTurnToAgent_KeepsAThreadAlreadyStored(t *testing.T) {
+	sessions := NewSessionManager(filepath.Join(t.TempDir(), "sessions.json"))
+	session := sessions.GetOrCreateActive("bridge:user")
+	session.SetAgentSessionID("thread-earlier", "codex")
+	if err := sendTurnToAgent(&resumeTestAgentSession{}, "codex", session, sessions, "cmsg-2", SessionRuntime{}, "hi", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := session.GetAgentSessionID(); got != "thread-earlier" {
+		t.Fatalf("a stored thread is replaced only by the end-of-turn bookkeeping, got %q", got)
 	}
 }
 

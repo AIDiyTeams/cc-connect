@@ -131,9 +131,13 @@ func cutTurnCode(p Platform, replyCtx any) string {
 
 // sendTurnToAgent sends a turn's prompt and, once the agent's thread accepted
 // it, records the turn so a later re-delivery continues instead of repeating.
-func sendTurnToAgent(agent AgentSession, session *Session, sessions *SessionManager, turn string, runtime SessionRuntime, prompt string, images []ImageAttachment, files []FileAttachment) error {
+// It also records the thread a new session just opened: otherwise the thread
+// id is stored only when the turn ends, and a first turn cut midway would run
+// again from the start instead of continuing.
+func sendTurnToAgent(agent AgentSession, agentType string, session *Session, sessions *SessionManager, turn string, runtime SessionRuntime, prompt string, images []ImageAttachment, files []FileAttachment) error {
 	err := sendWithSessionRuntime(agent, runtime, prompt, images, files)
 	if err == nil && turn != "" && session != nil {
+		session.CompareAndSetAgentSessionID(agent.CurrentSessionID(), agentType)
 		session.MarkSubmittedTurn(turn)
 		if sessions != nil {
 			sessions.Save()

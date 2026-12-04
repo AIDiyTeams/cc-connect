@@ -4399,7 +4399,7 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 	// EventPermissionRequest while blocked — the event loop must run in parallel.
 	sendDone := make(chan error, 1)
 	go func() {
-		sendDone <- sendTurnToAgent(state.agentSession, session, sessions, msg.MessageID, msg.Runtime, promptContent, msg.Images, msg.Files)
+		sendDone <- sendTurnToAgent(state.agentSession, e.agent.Name(), session, sessions, msg.MessageID, msg.Runtime, promptContent, msg.Images, msg.Files)
 	}()
 
 	e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, msg.Content)
@@ -6901,7 +6901,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				nextSend := make(chan error, 1)
 				go func() {
-					nextSend <- sendTurnToAgent(state.agentSession, session, sessions, queued.messageID, queued.runtime, queuedPrompt, queued.images, queued.files)
+					nextSend <- sendTurnToAgent(state.agentSession, e.agent.Name(), session, sessions, queued.messageID, queued.runtime, queuedPrompt, queued.images, queued.files)
 				}()
 				pendingSend = nextSend
 
@@ -7385,7 +7385,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 
 		sendDone := make(chan error, 1)
 		go func() {
-			sendDone <- sendTurnToAgent(state.agentSession, session, sessions, queued.messageID, queued.runtime, prompt, queued.images, queued.files)
+			sendDone <- sendTurnToAgent(state.agentSession, e.agent.Name(), session, sessions, queued.messageID, queued.runtime, prompt, queued.images, queued.files)
 		}()
 
 		var stopTyping func()
