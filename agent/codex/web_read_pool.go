@@ -215,8 +215,11 @@ func (s *appServerSession) readPage(script, address string, extra []string, rend
 			return output, truncated, nil
 		}
 	}
+	// With a hosted crawler a reader never waits long for a local browser: a
+	// refused page the crawler could not read rarely opens in a local browser
+	// either, and the direct text is the better answer than a long queue.
 	wait := webBrowserWaitLocally
-	if hosted && !triedHosted {
+	if hosted {
 		wait = webBrowserWaitHosted
 	}
 	if release, ok := acquireBrowserSlot(ctx, wait); ok {

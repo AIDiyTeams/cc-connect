@@ -277,3 +277,20 @@ func TestResearchSearchOriginalPagesUseTheDirectReadPool(t *testing.T) {
 		t.Fatalf("readTop waited on inventory or browser budgets: %q", out)
 	}
 }
+
+func TestWebReadRefusedPageDoesNotQueueForABrowserAfterTheCrawlerFails(t *testing.T) {
+	dir := isolateBrowserSlots(t, 1)
+	holdAllBrowserSlots(t, dir, 1)
+	webBrowserWaitLocally = 30 * time.Second
+	s := webReadTestSession(t, strings.Replace(renderNeedingReader, "'incomplete'", "'refused'", 1))
+	s.runtime.MachineCapabilityToken = "machine-capability-secret"
+	externalDataTestServer(t, s, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+	began := time.Now()
+	out, err := s.readWebPage(map[string]any{"url": "https://example.com/blocked"})
+	if err != nil || !strings.Contains(out, "No browser render was available") {
+		t.Fatalf("refused page: %q %v", out, err)
+	}
+	if elapsed := time.Since(began); elapsed > 10*time.Second {
+		t.Fatalf("waited %s for a local browser after the crawler failed", elapsed)
+	}
+}
