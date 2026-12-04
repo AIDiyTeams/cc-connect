@@ -106,7 +106,7 @@ func TestPublicResearchProfileLimitsToolsAndContextWithoutChangingFences(t *test
 		t.Fatal("research base is not focused or lost its trust boundary")
 	}
 	policy := s.turnDeveloperInstructions()["settings"].(map[string]any)["developer_instructions"].(string)
-	if strings.Contains(policy, imageFramingInstructions) || strings.Contains(policy, teamCoordinationHelperFallback) || !strings.Contains(policy, "Verify source evidence") {
+	if strings.Contains(policy, imageFramingInstructions) || strings.Contains(policy, teamCoordinationHelperFallback(false)) || !strings.Contains(policy, "Verify source evidence") {
 		t.Fatal("research inherited image/team framing or lost current instructions")
 	}
 	s.runtime.ToolProfile = ""

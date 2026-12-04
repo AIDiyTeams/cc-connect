@@ -31,6 +31,14 @@ type TurnLivenessReporter interface {
 	ReportTurnAlive(ctx context.Context, replyCtx any) error
 }
 
+// PermissionWithdrawalNotifier is an optional AgentSession capability. The
+// returned channel closes when the request can no longer be answered because the
+// agent stopped waiting on it (its turn ended, was interrupted, or the process
+// exited), so a card for it is retired instead of failing whoever answers late.
+type PermissionWithdrawalNotifier interface {
+	PermissionWithdrawn(requestID string) <-chan struct{}
+}
+
 type AgentTraceEvent struct {
 	PublicActivity *PublicActivity
 	TraceID        string
@@ -462,6 +470,7 @@ type InteractionRequest struct {
 	Kind          InteractionKind        `json:"kind"`
 	ToolName      string                 `json:"tool_name,omitempty"`
 	InputPreview  string                 `json:"input_preview,omitempty"`
+	Reason        string                 `json:"reason,omitempty"` // approvals: the Agent's own explanation of why it asks
 	Questions     []UserQuestion         `json:"questions,omitempty"`
 	Options       []InteractionOption    `json:"options,omitempty"`
 	Form          *InteractionForm       `json:"form,omitempty"`
@@ -556,6 +565,32 @@ type SessionRuntimeStarter interface {
 // Startup support alone does not imply this security contract.
 type IsolatedSessionAgent interface {
 	SupportsIsolatedSessions() bool
+}
+
+// SealedSessionAgent can run a session whose workspace is encrypted and removed
+// between turns (SessionRuntime.Sealed): everything the session keeps, its own
+// conversation records included, lives in that workspace.
+type SealedSessionAgent interface {
+	IsolatedSessionAgent
+	// SealedWorkspaceContents names what a sealed copy leaves out, as slash
+	// paths or patterns relative to the workspace: skip is made again by the
+	// next start, scratch may be dropped when the session is too large.
+	SealedWorkspaceContents() (skip, scratch []string)
+	// ReleaseSealedWorkspace ends every process working in workspace, returns
+	// once they are gone, and reports the last agent session ID it knows. An
+	// error means a process may still be writing there.
+	ReleaseSealedWorkspace(ctx context.Context, workspace string) (agentSessionID string, err error)
+}
+
+// ErrSessionMaterialUnavailable reports that a session to resume cannot be
+// restored. It must never be answered by starting an empty one.
+var ErrSessionMaterialUnavailable = errors.New("SESSION_MATERIAL_UNAVAILABLE")
+
+// ConversationForgetter removes what an agent on a person's own computer keeps
+// there for one application conversation outside the conversation itself. It
+// must be idempotent; agents elsewhere have nothing to forget.
+type ConversationForgetter interface {
+	ForgetConversation(chatSessionID string) error
 }
 
 // SessionRuntimeCompatibility detects startup-only configuration changes that

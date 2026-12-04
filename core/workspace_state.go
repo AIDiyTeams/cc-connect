@@ -135,6 +135,21 @@ func (p *workspacePool) GetOrCreate(workspace string) *workspaceState {
 	return s
 }
 
+// take removes and returns the state for a workspace, or nil.
+func (p *workspacePool) take(workspace string) *workspaceState {
+	state := p.Get(workspace)
+	if state == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.states[state.workspace] != state {
+		return nil
+	}
+	delete(p.states, state.workspace)
+	return state
+}
+
 // ReapIdle removes and returns workspace paths that have been idle longer than idleTimeout.
 // A zero idleTimeout disables reaping entirely.
 func (p *workspacePool) ReapIdle() []string {

@@ -183,10 +183,34 @@ func TestWebSearchToolOfferedToConversationsOnlyWhenConfigured(t *testing.T) {
 	if advertisesWebSearch(s) {
 		t.Fatal("a background task without a conversation received the tool")
 	}
+	s.runtime.Scene = "brand_competitor_discovery"
+	if !advertisesWebSearch(s) {
+		t.Fatal("competitor discovery, which has no conversation, did not get the platform search")
+	}
+	if got := s.webSearchScenario(false); got != webSearchScenarioResearch {
+		t.Fatalf("competitor discovery searched as %q, want the research scenario", got)
+	}
 	s.runtime.ChatSessionID = "csess-a"
 	s.runtime.Scene = "brand_analysis"
 	if advertisesWebSearch(s) {
 		t.Fatal("the dedicated brand-analysis tool set changed")
+	}
+}
+
+func TestCompetitorDiscoveryEffort(t *testing.T) {
+	held := "max"
+	if competitorDiscoveryHoldsHigh {
+		held = "high"
+	}
+	for _, c := range []struct{ scene, effort, want string }{
+		{"brand_competitor_discovery", "max", held},
+		{"brand_competitor_discovery", "low", "low"},
+		{"brand_analysis", "max", "max"},
+		{"", "max", "max"},
+	} {
+		if got := competitorDiscoveryEffort(c.scene, c.effort); got != c.want {
+			t.Fatalf("scene %q effort %q: got %q, want %q", c.scene, c.effort, got, c.want)
+		}
 	}
 }
 

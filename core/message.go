@@ -211,6 +211,23 @@ type SessionRuntime struct {
 	// IsolationKey is a Portal-computed SHA-256 scope for one external conversation.
 	// It is trusted runtime metadata, never derived from message text.
 	IsolationKey string `json:"isolation_key,omitempty"`
+	// SealKey makes this an isolated session that is kept only as an encrypted
+	// file between its turns (see sealed_session.go). The engine takes it out of
+	// the runtime before anything else sees the turn: it never reaches an agent,
+	// the environment, a file, a hook or a log.
+	SealKey SealKey `json:"seal_key,omitempty"`
+	// SealResume says an earlier turn of this session ran somewhere. A host that
+	// holds no sealed copy of it must fail the turn instead of starting anew.
+	SealResume bool `json:"seal_resume,omitempty"`
+	// Sealed is set by the engine, never by a message: this turn belongs to a
+	// sealed session, so no content of it may be kept outside its workspace.
+	Sealed bool `json:"-"`
+	// SkillAllowlist, when present, names the only paths of the shared skill
+	// library (relative to its root) this session may see. Present and empty
+	// hides all of it; nil leaves the library's ordinary rules in place.
+	SkillAllowlist []string `json:"skill_allowlist,omitempty"`
+	// MethodFilesAPI is where this turn reads the files attached to its task.
+	MethodFilesAPI string `json:"method_files_api,omitempty"`
 	// Explicit delivery keeps downloaded reference inputs out of generated results.
 	MediaDeliveryMode  string   `json:"media_delivery_mode,omitempty"`
 	Scene              string   `json:"scene,omitempty"`
@@ -376,6 +393,7 @@ type Event struct {
 	ToolName                 string                 // populated for EventToolUse, EventPermissionRequest
 	ToolInput                string                 // human-readable summary of tool input
 	ToolInputRaw             map[string]any         // raw tool input (for EventPermissionRequest, used in allow response)
+	ApprovalReason           string                 // EventPermissionRequest: why the Agent asks, in its own words; empty when it gave none
 	ToolResult               string                 // populated for EventToolResult
 	ToolStatus               string                 // optional status for EventToolResult (e.g. completed/failed)
 	ToolExitCode             *int                   // optional exit code for EventToolResult

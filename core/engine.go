@@ -328,6 +328,11 @@ type Engine struct {
 
 	// Data directory for socket path injection
 	dataDir string
+
+	// Sealed sessions (sealed_session.go): turns Stop waits for.
+	sealedMu     sync.Mutex
+	sealedClosed bool // protected by sealedMu
+	sealedWork   sync.WaitGroup
 }
 
 // workspaceInitFlow tracks a channel that is being onboarded to a workspace.
@@ -366,6 +371,7 @@ type interactiveState struct {
 	mediaDeliveryMode      string // protected by mu; scoped to the current turn
 	turnBudgetSeconds      int    // protected by mu; replaced for every foreground/queued turn
 	agentSession           AgentSession
+	startErr               error // why agentSession could not be started
 	platform               Platform
 	replyCtx               any
 	currentMessageID       string
@@ -818,6 +824,7 @@ func (e *Engine) SetMultiWorkspace(baseDir, bindingStorePath string) {
 	e.workspacePool = newWorkspacePool(DefaultWorkspaceIdleTimeout)
 	e.initFlows = make(map[string]*workspaceInitFlow)
 	go e.runIdleReaper()
+	go e.runSealedSweeper()
 }
 
 // SetWorkspaceShare configures shared skill-library forwarding for multi-workspace.
@@ -2467,6 +2474,7 @@ func (e *Engine) Stop() error {
 			state.agentSession.Close()
 		}
 	}
+	e.stopSealedWork()
 
 	if e.rateLimiter != nil {
 		e.rateLimiter.Stop()
@@ -2868,6 +2876,11 @@ func (e *Engine) startMessageRecallMonitor(sessionKey string) context.CancelFunc
 }
 
 func (e *Engine) handleMessage(p Platform, msg *Message) {
+	if msg.Runtime.SealKey != "" && !msg.Recalled {
+		e.handleSealedMessage(p, msg)
+		return
+	}
+	msg.Runtime.SealKey = ""
 	isolated := msg.Runtime.IsolationKey != ""
 	var isolatedWorkspace string
 	if isolated {
@@ -3652,33 +3665,54 @@ func newInteractionID() string {
 	return fmt.Sprintf("interaction-%d", time.Now().UnixNano())
 }
 
+// awaitOutcome is how a wait on the user's answer ended.
+type awaitOutcome int
+
+const (
+	answerDelivered  awaitOutcome = iota // the user answered; the turn continues with it
+	turnReleased                         // nobody answered in time; the caller ends the turn
+	requestWithdrawn                     // the agent no longer waits on this request; the turn goes on
+)
+
 // awaitAnswer blocks until the paused turn is answered. A structured question
-// left unanswered past pausedTurnRelease releases the turn instead and reports
-// true; the caller then ends the turn so its Agent process can exit, while the
-// control plane keeps the question answerable and continues on its answer.
-func (e *Engine) awaitAnswer(state *interactiveState, pending *pendingPermission, releasable bool) bool {
-	if !releasable || e.pausedTurnRelease <= 0 {
-		<-pending.Resolved
-		return false
+// left unanswered past pausedTurnRelease releases the turn instead; the caller
+// then ends the turn so its Agent process can exit, while the control plane
+// keeps the question answerable and continues on its answer. A request the
+// agent itself gave up (its turn ended or was interrupted) is reported as
+// withdrawn so the event loop is not held by a card nothing waits on.
+func (e *Engine) awaitAnswer(state *interactiveState, pending *pendingPermission, releasable bool) awaitOutcome {
+	var withdrawn <-chan struct{}
+	if notifier, ok := state.agentSession.(PermissionWithdrawalNotifier); ok {
+		withdrawn = notifier.PermissionWithdrawn(pending.RequestID)
 	}
-	timer := time.NewTimer(e.pausedTurnRelease)
-	defer timer.Stop()
+	var release <-chan time.Time
+	if releasable && e.pausedTurnRelease > 0 {
+		timer := time.NewTimer(e.pausedTurnRelease)
+		defer timer.Stop()
+		release = timer.C
+	}
+	outcome := turnReleased
 	select {
 	case <-pending.Resolved:
-		return false
-	case <-timer.C:
+		return answerDelivered
+	case <-release:
+	case <-withdrawn:
+		outcome = requestWithdrawn
 	}
-	if !pending.claim() {
-		// The answer won the race; it is being delivered to this turn.
-		<-pending.Resolved
-		return false
+	for !pending.claim() {
+		// An answer holds the claim: it either reaches this turn or is refused and lets go.
+		select {
+		case <-pending.Resolved:
+			return answerDelivered
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 	state.mu.Lock()
 	if state.pending == pending {
 		state.pending = nil
 	}
 	state.mu.Unlock()
-	return true
+	return outcome
 }
 
 // RespondInteraction resolves the structured interaction currently waiting on
@@ -4254,7 +4288,18 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 	}
 
 	if state.agentSession == nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
+		switch {
+		case msg.Runtime.Sealed && errors.Is(state.startErr, ErrSessionMaterialUnavailable):
+			e.failSealedTurn(p, msg)
+		case msg.Runtime.Sealed:
+			e.failTurn(p, msg.ReplyCtx, turnFailureAgentStart, e.i18n.T(MsgFailedToStartAgentSession))
+		default:
+			// A turn-tracking platform must learn the turn ended; a text reply
+			// would read as the agent's answer, with no cost behind it.
+			e.reportTurnEndedWithoutReply(p, msg.ReplyCtx, turnFailureAgentStart, e.i18n.T(MsgFailedToStartAgentSession), func() {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
+			})
+		}
 		return
 	}
 
@@ -4358,9 +4403,17 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 	state.mu.Lock()
 	alive := state.agentSession != nil && state.agentSession.Alive() && !state.stopped && !state.eventsNeedResync
 	state.mu.Unlock()
-	if alive {
+	if alive && !msg.Runtime.Sealed {
 		e.startUnsolicitedReader(state, session, sessions, interactiveKey, workspaceDir)
 	}
+}
+
+// hookContent is what hooks may see of a session's text: nothing of a sealed one.
+func hookContent(session *Session, content string) string {
+	if session != nil && session.historyDisabled() {
+		return ""
+	}
+	return content
 }
 
 func (e *Engine) logTurnStoppedBeforeAgent(key, messageID, phase string) {
@@ -4404,6 +4457,14 @@ func (e *Engine) finishStoppedLaunch(launch *turnLaunch, state *interactiveState
 // getOrCreateWorkspaceAgent returns (or creates) a scoped agent and session manager.
 // workspace must be a normalized path (from resolveWorkspace or normalizeWorkspacePath).
 func (e *Engine) getOrCreateWorkspaceAgent(workspace string) (Agent, *SessionManager, error) {
+	h := sha256.Sum256([]byte(workspace))
+	return e.workspaceAgentWithStore(workspace, filepath.Join(filepath.Dir(e.sessions.StorePath()),
+		fmt.Sprintf("%s_ws_%s.json", e.name, hex.EncodeToString(h[:4]))))
+}
+
+// workspaceAgentWithStore is getOrCreateWorkspaceAgent with the session file
+// to use; empty keeps the sessions in memory.
+func (e *Engine) workspaceAgentWithStore(workspace, sessionFile string) (Agent, *SessionManager, error) {
 	if e.workspacePool == nil {
 		return nil, nil, fmt.Errorf("workspace pool not initialized (multi-workspace mode not enabled)")
 	}
@@ -4489,9 +4550,6 @@ func (e *Engine) getOrCreateWorkspaceAgent(workspace string) (Agent, *SessionMan
 	}
 
 	// Create per-workspace session manager
-	h := sha256.Sum256([]byte(workspace))
-	sessionFile := filepath.Join(filepath.Dir(e.sessions.StorePath()),
-		fmt.Sprintf("%s_ws_%s.json", e.name, hex.EncodeToString(h[:4])))
 	sessions := NewSessionManager(sessionFile)
 
 	ws.agent = agent
@@ -4616,7 +4674,7 @@ func (e *Engine) getOrCreateInteractiveStateWithRuntime(sessionKey string, p Pla
 		return state
 	}
 	if start.err != nil {
-		newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true}
+		newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, startErr: start.err}
 		state := e.publishInteractiveState(sessionKey, newState, startup)
 		unlockStartup()
 		slog.Error("failed to start interactive session", "error", start.err, "elapsed", start.elapsed)
@@ -4898,7 +4956,7 @@ func (e *Engine) startInteractiveAgent(sessionKey string, p Platform, session *S
 	// cc-connect project that happens to share a Session row), the agent
 	// can detect the mismatch and we should clear the ID rather than
 	// resume a conversation that has nothing to do with this project.
-	if startSessionID != "" {
+	if startSessionID != "" && !runtime.Sealed {
 		if validator, ok := agent.(SessionIDValidator); ok && !validator.ValidateSessionID(e.ctx, startSessionID) {
 			slog.Warn("session ID does not belong to this project, clearing it",
 				"session_key", sessionKey, "invalid_session_id", startSessionID)
@@ -4909,9 +4967,11 @@ func (e *Engine) startInteractiveAgent(sessionKey string, p Platform, session *S
 	}
 	isResume := startSessionID != ""
 	startAt := time.Now()
-	agentSession, err := startSessionWithRuntime(e.ctx, agent, startSessionID, runtime)
+	agentSession, err := startSessionRetryingInterrupted(e.ctx, sessionKey, func() (AgentSession, error) {
+		return startSessionWithRuntime(e.ctx, agent, startSessionID, runtime)
+	})
 	startElapsed := time.Since(startAt)
-	if err != nil && startSessionID != "" {
+	if err != nil && startSessionID != "" && !runtime.Sealed {
 		// If resume/continue failed, try a fresh session as fallback.
 		slog.Error("session resume failed, falling back to fresh session",
 			"session_key", sessionKey, "failed_session_id", startSessionID,
@@ -6318,6 +6378,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Kind:          pending.InteractionKind,
 					ToolName:      event.ToolName,
 					InputPreview:  event.ToolInput,
+					Reason:        event.ApprovalReason,
 					Questions:     event.Questions,
 					Form:          event.Form,
 					UserAction:    event.UserAction,
@@ -6340,7 +6401,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				toolInput := truncateIf(event.ToolInput, permLimit)
 				prompt := fmt.Sprintf(e.i18n.T(MsgPermissionPrompt), event.ToolName, toolInput)
-				e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput)
+				e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput, session)
 			}
 
 			// Stop idle timer while waiting for user permission response;
@@ -6350,7 +6411,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				idleTimer.Stop()
 			}
 
-			if e.awaitAnswer(state, pending, structuredSent) {
+			// An approval cannot be continued by a later turn the way a question can, so
+			// it is held until the user answers, stops the turn, or the session closes.
+			outcome := e.awaitAnswer(state, pending, structuredSent && isAskQuestion)
+			if outcome == requestWithdrawn {
+				slog.Info("permission request withdrawn by the agent",
+					"request_id", event.RequestID, "interaction_id", pending.InteractionID)
+				// The card is told at once, so nobody answers a request nothing waits on.
+				e.reportInteractionResponseStatus(p, replyCtx, pending.InteractionID, "withdrawn", "INTERACTION_WITHDRAWN")
+				if idleTimer != nil {
+					idleTimer.Reset(e.eventIdleTimeout)
+				}
+				continue
+			}
+			if outcome == turnReleased {
 				slog.Info("paused turn released without an answer",
 					"session_key", sessionKey, "interaction_id", pending.InteractionID, "after", e.pausedTurnRelease)
 				sp.discard()
@@ -6495,7 +6569,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Event:      HookEventMessageSent,
 					SessionKey: sessionKey,
 					Platform:   p.Name(),
-					Content:    baseResponse,
+					Content:    hookContent(session, baseResponse),
 				})
 			}
 
@@ -6551,7 +6625,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 			// DEBUG: full assistant response for in-depth debugging.
-			if slog.Default().Enabled(e.ctx, slog.LevelDebug) {
+			if !session.historyDisabled() && slog.Default().Enabled(e.ctx, slog.LevelDebug) {
 				slog.Debug("turn response",
 					"session", session.ID,
 					"agent_session", session.GetAgentSessionID(),
@@ -6936,12 +7010,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			if event.Error != nil {
 				errMsg := event.Error.Error()
-				slog.Error("agent error", "error", event.Error)
+				// An agent's error may quote the conversation.
+				logged := errMsg
+				if session.historyDisabled() {
+					logged = "agent error in a sealed session"
+				}
+				slog.Error("agent error", "error", logged)
 				e.hooks.Emit(HookEvent{
 					Event:      HookEventError,
 					SessionKey: sessionKey,
 					Platform:   p.Name(),
-					Error:      event.Error.Error(),
+					Error:      logged,
 				})
 				userMsg := fmt.Sprintf(e.i18n.T(MsgError), errMsg)
 				for _, h := range agentErrorHandlers {
@@ -6969,6 +7048,15 @@ channelClosed:
 	state.eventsNeedResync = true
 	state.mu.Unlock()
 	e.resetKeepingQueuedMessages(sessionKey, state)
+
+	if len(textParts) == 0 {
+		// Nothing reached the platform: a turn-tracking platform would otherwise
+		// wait for a reply until its own timeout.
+		state.mu.Lock()
+		p := state.platform
+		state.mu.Unlock()
+		e.reportTurnEndedWithoutReply(p, replyCtx, turnFailureAgentExited, fmt.Sprintf(e.i18n.T(MsgError), "agent process exited"), nil)
+	}
 
 	if len(textParts) > 0 {
 		state.mu.Lock()
@@ -7000,7 +7088,7 @@ channelClosed:
 			Event:      HookEventMessageSent,
 			SessionKey: sessionKey,
 			Platform:   p.Name(),
-			Content:    fullResponse,
+			Content:    hookContent(session, fullResponse),
 		})
 
 		if toolCount > 0 && segmentStart > 0 {
@@ -12343,11 +12431,11 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 
 // sendPermissionPrompt sends a permission prompt with interactive buttons when
 // the platform supports them. Fallback chain: InlineButtonSender → CardSender → plain text.
-func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput string) {
+func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput string, session *Session) {
 	e.hooks.Emit(HookEvent{
 		Event:    HookEventPermissionRequested,
 		Platform: p.Name(),
-		Content:  prompt,
+		Content:  hookContent(session, prompt),
 		Extra:    map[string]any{"tool_name": toolName},
 	})
 

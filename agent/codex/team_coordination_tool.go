@@ -13,6 +13,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -44,7 +46,19 @@ var (
 	// Portal writes the CMO API with raw scope IDs and the helper compares them
 	// URI-encoded, so only IDs that need no encoding can match on both sides.
 	teamCoordinationScopePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$`)
+	teamCoordinationRunPattern   = regexp.MustCompile(`^mr-[0-9a-f]{32}$`)
 )
+
+// Cloud method actions and the arguments each takes; see method_tool.go. The helper enforces what may leave the computer.
+var teamCoordinationMethodActions = map[string][]string{
+	"catalog":  {},
+	"run":      {"methodId", "requestId", "methodInput"},
+	"continue": {"runId", "requestId", "methodInput"},
+	"status":   {"runId"},
+	"stop":     {"runId"},
+	"clear":    {"runId"},
+	"download": {"runId", "deliverableIndex"},
+}
 
 // The fields each operation carries to the helper; every other schema field
 // must be absent or empty for that operation.
@@ -57,12 +71,16 @@ var teamCoordinationOperationFields = map[string]map[string]bool{
 	"outcome": {"planId": true, "outcomeId": true},
 	"review":  {"planId": true, "verdict": true, "delivered": true, "note": true},
 	"report":  {"sourceMessageId": true, "asks": true, "closing": true},
+	"method": {"methodAction": true, "methodId": true, "runId": true, "requestId": true, "methodInput": true,
+		"deliverableIndex": true},
 }
 
 var teamCoordinationSchemaFields = map[string]bool{
 	"employeeId": true, "planId": true, "executionKind": true, "title": true, "brief": true,
 	"sourceMessageId": true, "contextMessageIds": true, "note": true, "outcomeId": true,
 	"deliverables": true, "verdict": true, "delivered": true, "asks": true, "closing": true,
+	"methodAction": true, "methodId": true, "runId": true, "requestId": true, "methodInput": true,
+	"deliverableIndex": true,
 }
 
 // Portal's bounds for what the team card shows; the same numbers as CmoHandoff,
@@ -76,16 +94,29 @@ const (
 // thread's session metadata on resume and ignores new ones. A conversation that
 // began before this tool existed reaches the same operations through the helper
 // the tool wraps, and is told so only while that can be the case.
-const teamCoordinationHelperFallback = "Team coordination fallback: if " + teamCoordinationToolName +
-	" is not among your tools in this conversation (a conversation keeps the tools it started with), " +
-	"perform the same CMO operations with the Skills-OL helper instead: " +
-	"CMO_API='<trusted [CMO_API=...] value of this turn>' node \"${SKILLS_OL_DIR:?}/cmo-handoff.mjs\" " +
-	"context|handoff|status <planId>|message <planId>|outcome <planId> <outcomeId>|review <planId>|report. The helper attaches " +
-	"current authority: never read, print or pass tokens or nonces, or hand-write HTTP. handoff takes {sourceMessageId," +
-	"contextMessageIds,employeeId,executionKind,title,brief,deliverables}, message takes {note,sourceMessageId} (either or both), " +
-	"review takes {verdict,delivered,note} and report takes {sourceMessageId,asks,closing}, each as one JSON object on stdin, built with a " +
-	"JSON library or quoted heredoc; never shell-interpolate user text. Exit 0 prints the receipt; otherwise " +
-	"stderr gives the HTTP status, code and reason."
+func teamCoordinationHelperFallback(ownComputer bool) string {
+	methods := "method catalog|method run|method continue <runId>|method status <runId>|method stop <runId>|method clear <runId>. " +
+		"method run takes {requestId,methodId,input} and method continue takes {requestId,input} on stdin; from your shell they carry " +
+		"key points and file names only, never whole files. "
+	if ownComputer {
+		// Sending the user's material needs the app's own consent card and
+		// records, which only the tool has; the local broker refuses it.
+		methods = "method catalog|method status <runId>|method stop <runId>|method clear <runId>. " +
+			"Starting or continuing a method, and downloading its files, is only possible with the tool: without operation=method " +
+			"and methodAction=continue on it, tell the user to open a new conversation for that. "
+	}
+	return "Team coordination fallback: if " + teamCoordinationToolName +
+		" is not among your tools in this conversation (a conversation keeps the tools it started with), " +
+		"perform the same CMO operations with the Skills-OL helper instead: " +
+		"CMO_API='<trusted [CMO_API=...] value of this turn>' node \"${SKILLS_OL_DIR:?}/cmo-handoff.mjs\" " +
+		"context|handoff|status <planId>|message <planId>|outcome <planId> <outcomeId>|review <planId>|report|" + methods +
+		"Use it the same way for methods when the tool has no operation=method or its methodAction has no continue. The helper attaches " +
+		"current authority: never read, print or pass tokens or nonces, or hand-write HTTP. handoff takes {sourceMessageId," +
+		"contextMessageIds,employeeId,executionKind,title,brief,deliverables}, message takes {note,sourceMessageId} (either or both), " +
+		"review takes {verdict,delivered,note}, report takes {sourceMessageId,asks,closing}, each as one JSON object on stdin, built with a " +
+		"JSON library or quoted heredoc; never shell-interpolate user text. Exit 0 prints the receipt; otherwise " +
+		"stderr gives the HTTP status, code and reason."
+}
 
 func teamCoordinationDynamicTool() map[string]any {
 	text := func(description string) map[string]any {
@@ -103,12 +134,59 @@ func teamCoordinationDynamicTool() map[string]any {
 			"operation=review records your check of a handoff's delivery, shown to the user: verdict, how many deliverables are usable " +
 			"(delivered) and note (required when returned). operation=report puts, for the user request the work serves (sourceMessageId), " +
 			"the decisions only the user can make (asks) and the closing sentence on the team card. " +
+			"operation=method calls a Tomako cloud method listed in context.methods (methodAction=catalog lists them): " +
+			"methodAction=run with methodId, a requestId you keep for retries and methodInput; the method runs in the cloud and its " +
+			"result or the list of what it is missing comes back to this conversation as a new turn, so end your turn after run. " +
+			"methodAction=continue answers a run's missing list, and also asks for changes to what this conversation's method delivered " +
+			"(always that run, by its runId); status reads a run; stop stops it when the user asks; clear removes the run's cloud copy of " +
+			"the user's material when the user wants that (results stay); download (runId, deliverableIndex) saves a delivered file to a " +
+			"local path you then move where the user wants, under the usual approvals. " +
+			"When the user's request matches a listed method, use it instead of doing that work from memory. methodInput carries " +
+			"key points and figures you took from the user's material, with each source's local path and position, so the app can send " +
+			"them again later without asking; only base names leave. Never put in folders, archives, source code, Git content, " +
+			"environment, key or configuration files, or secrets. A whole document goes in files by path: the app itself asks the user " +
+			"with a card before sending it, so do not ask separately. A declined or replied result means nothing was sent. " +
+			"A result with needsSources or next says what to do now: follow it, and keep the same requestId unless it says otherwise. " +
+			"Tell the user what was sent (the receipt's sent). " +
 			"Credentials and request signing are handled by the platform.",
 		"inputSchema": map[string]any{
 			"type": "object", "additionalProperties": false, "required": []string{"operation"},
 			"properties": map[string]any{
 				"operation": map[string]any{"type": "string",
-					"enum": []string{"context", "handoff", "status", "message", "outcome", "review", "report"}},
+					"enum": []string{"context", "handoff", "status", "message", "outcome", "review", "report", "method"}},
+				"methodAction": map[string]any{"type": "string", "enum": []string{"catalog", "run", "continue", "status", "stop", "clear", "download"}},
+				"methodId":     text("method run: the methodId from context.methods."),
+				"runId":        text("method continue, status, stop, clear and download: the mr-... runId from a method receipt."),
+				"requestId":    text("method run and continue: an id you choose for this call (letters, digits, . _ : -); reuse it on retry."),
+				"deliverableIndex": map[string]any{"type": "integer", "minimum": 0, "maximum": 99,
+					"description": "method download: position in the receipt's outcome.deliverables, from 0."},
+				"methodInput": map[string]any{"type": "object", "additionalProperties": false,
+					"description": "method run and continue: what the method needs.",
+					"properties": map[string]any{
+						"request":   text("The user's request in their words or a faithful summary, up to 4000 characters."),
+						"keyPoints": text("Key points and figures from the user's material, each noting its file, up to 20000 characters."),
+						"sources": map[string]any{"type": "array", "maxItems": 30,
+							"description": "Files the key points came from: the local path (a name only when there is no local file) and position.",
+							"items": map[string]any{"type": "object", "additionalProperties": false,
+								"properties": map[string]any{
+									"path":      text("Local path; only the base name is sent."),
+									"name":      text("File or page name, when there is no local path."),
+									"position":  text("Where in the file: pages, sheets, sections; up to 300 characters. Not sent."),
+									"note":      text("What was taken from it, up to 300 characters."),
+									"keyPoints": text("Key points of this file alone; required for a file listed in needsSources."),
+									"replaces":  text("The old name or path, when this file takes the place of one sent before."),
+								}}},
+						"files": map[string]any{"type": "array", "maxItems": 5,
+							"description": "Documents to send whole (pdf, docx, xlsx, pptx, csv, md, images; 20 MB each). The app asks the user.",
+							"items": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"path"},
+								"properties": map[string]any{
+									"path":     text("Local path."),
+									"replaces": text("The old name or path, when this file takes the place of one sent before."),
+								}}},
+						"locale": text("The user's language, e.g. zh or en."),
+						"complete": map[string]any{"type": "boolean",
+							"description": "continue only, after METHOD_MATERIAL_EXPIRED: methodInput holds everything the method needs again."},
+					}},
 				"employeeId":      text("handoff: the employee id from operation=context."),
 				"planId":          text("status, message, outcome and review: the wp-<uuid> planId from a receipt."),
 				"outcomeId":       text("outcome: the id of an outcome listed for that work in TEAM IN THIS CONVERSATION."),
@@ -147,13 +225,19 @@ func cmoCoordinationAuthorized(runtime core.SessionRuntime) bool {
 }
 
 func cmoAPIMatchesScope(runtime core.SessionRuntime) bool {
+	return productAPIMatchesScope(runtime, runtime.CmoAPI, "/cmo")
+}
+
+// productAPIMatchesScope reports whether address is exactly path under the
+// turn's own product, over https.
+func productAPIMatchesScope(runtime core.SessionRuntime, address, path string) bool {
 	if !teamCoordinationScopePattern.MatchString(runtime.WorkspaceID) || !teamCoordinationScopePattern.MatchString(runtime.BrandID) {
 		return false
 	}
-	api, err := url.Parse(runtime.CmoAPI)
+	api, err := url.Parse(address)
 	return err == nil && api.Scheme == "https" && api.Host != "" && api.User == nil && api.Opaque == "" &&
 		api.RawQuery == "" && !api.ForceQuery && api.Fragment == "" && api.RawFragment == "" &&
-		api.EscapedPath() == "/api/workspaces/"+runtime.WorkspaceID+"/products/"+runtime.BrandID+"/cmo"
+		api.EscapedPath() == "/api/workspaces/"+runtime.WorkspaceID+"/products/"+runtime.BrandID+path
 }
 
 // teamCoordinationScript returns Skills-OL's CMO helper; without it the tool is not offered.
@@ -187,7 +271,47 @@ func (s *appServerSession) resumedThreadHasTeamTool(threadID, rolloutPath string
 	if rolloutPath == "" && threadID != "" {
 		rolloutPath = findSessionFile(threadID, s.codexHome)
 	}
-	return rolloutHasDynamicTool(rolloutPath, teamCoordinationToolName)
+	return rolloutHasDynamicTool(rolloutPath, teamCoordinationToolName) && rolloutToolEnumIncludes(rolloutPath, teamCoordinationToolName, "methodAction", "continue")
+}
+
+// rolloutToolEnumIncludes reports whether the named tool, as the thread restores it, offers a value of one of its
+// arguments. A thread keeps the schema it started with; one from before a value existed is told to use the helper.
+func rolloutToolEnumIncludes(path, name, property, value string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	line, err := bufio.NewReader(io.LimitReader(file, rolloutSessionMetaLimit)).ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false
+	}
+	var entry struct {
+		Payload struct {
+			DynamicTools []struct {
+				Name        string `json:"name"`
+				InputSchema struct {
+					Properties map[string]struct {
+						Enum []any `json:"enum"`
+					} `json:"properties"`
+				} `json:"inputSchema"`
+			} `json:"dynamic_tools"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(line, &entry) != nil {
+		return false
+	}
+	for _, tool := range entry.Payload.DynamicTools {
+		if tool.Name != name {
+			continue
+		}
+		for _, offered := range tool.InputSchema.Properties[property].Enum {
+			if offered == value {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // rolloutHasDynamicTool reports whether the thread's session metadata, which a
@@ -243,7 +367,7 @@ func teamCoordinationRequest(arguments map[string]any) (operation string, args [
 	operation, _ = arguments["operation"].(string)
 	fields, known := teamCoordinationOperationFields[operation]
 	if !known {
-		return "", nil, nil, fmt.Errorf("operation must be context, handoff, status, message, outcome, review or report")
+		return "", nil, nil, fmt.Errorf("operation must be context, handoff, status, message, outcome, review, report or method")
 	}
 	for key, value := range arguments {
 		if key == "operation" {
@@ -307,6 +431,9 @@ func teamCoordinationRequest(arguments map[string]any) (operation string, args [
 	case "report":
 		stdin, err = teamCoordinationReport(arguments)
 		return operation, nil, stdin, err
+	case "method":
+		args, stdin, err = teamCoordinationMethod(arguments)
+		return operation, args, stdin, err
 	}
 	var handoff teamCoordinationHandoff
 	if handoff.SourceMessageID, err = teamCoordinationID(arguments["sourceMessageId"], "sourceMessageId"); err != nil {
@@ -344,6 +471,73 @@ func teamCoordinationRequest(arguments map[string]any) (operation string, args [
 	}
 	stdin, _ = json.Marshal(handoff)
 	return operation, nil, stdin, nil
+}
+
+// teamCoordinationMethod maps a method action onto the helper's arguments; the helper checks the input itself.
+func teamCoordinationMethod(arguments map[string]any) ([]string, []byte, error) {
+	action, _ := arguments["methodAction"].(string)
+	takes, known := teamCoordinationMethodActions[action]
+	if !known {
+		return nil, nil, fmt.Errorf("methodAction must be catalog, run, continue, status, stop, clear or download")
+	}
+	for _, field := range []string{"methodId", "runId", "requestId", "methodInput", "deliverableIndex"} {
+		if !slices.Contains(takes, field) && !emptyToolArgument(arguments[field]) {
+			return nil, nil, fmt.Errorf("%s is not used by methodAction=%s", field, action)
+		}
+	}
+	args := []string{action}
+	body := map[string]any{}
+	if slices.Contains(takes, "methodId") {
+		methodID, err := teamCoordinationID(arguments["methodId"], "methodId")
+		if err != nil {
+			return nil, nil, err
+		}
+		body["methodId"] = methodID
+	}
+	if slices.Contains(takes, "runId") {
+		run, _ := arguments["runId"].(string)
+		if run = strings.TrimSpace(run); !teamCoordinationRunPattern.MatchString(run) {
+			return nil, nil, fmt.Errorf("runId must be a method receipt runId (mr-...)")
+		}
+		args = append(args, run)
+	}
+	if slices.Contains(takes, "deliverableIndex") {
+		index, ok := arguments["deliverableIndex"].(float64)
+		if !ok || index != float64(int(index)) || index < 0 || index > 99 {
+			return nil, nil, fmt.Errorf("deliverableIndex must be the position of the deliverable in outcome.deliverables, from 0")
+		}
+		args = append(args, strconv.Itoa(int(index)))
+	}
+	if !slices.Contains(takes, "methodInput") {
+		return args, nil, nil
+	}
+	request, input, err := teamCoordinationMethodCall(arguments)
+	if err != nil {
+		return nil, nil, err
+	}
+	body["requestId"], body["input"] = request, input
+	stdin, err := json.Marshal(body)
+	return args, stdin, err
+}
+
+func teamCoordinationMethodCall(arguments map[string]any) (string, map[string]any, error) {
+	request, err := teamCoordinationID(arguments["requestId"], "requestId")
+	if err != nil {
+		return "", nil, err
+	}
+	input, ok := arguments["methodInput"].(map[string]any)
+	if !ok || len(input) == 0 {
+		return "", nil, fmt.Errorf("methodInput must be an object with request or keyPoints")
+	}
+	if complete, present := input["complete"]; present && complete != nil {
+		if _, ok := complete.(bool); !ok {
+			return "", nil, fmt.Errorf("methodInput.complete must be true or false")
+		}
+		if complete == true && arguments["methodAction"] != "continue" {
+			return "", nil, fmt.Errorf("methodInput.complete applies to methodAction=continue")
+		}
+	}
+	return request, input, nil
 }
 
 func teamCoordinationReview(arguments map[string]any) ([]byte, error) {
@@ -489,7 +683,23 @@ type teamCoordinationCall struct {
 	cancel    context.CancelFunc
 	cleanup   func()
 	operation string
+	script    string
+	args      []string
+	stdin     []byte
 	secrets   []string
+}
+
+// setRequest replaces the helper's arguments and stdin before the call runs.
+func (c *teamCoordinationCall) setRequest(args []string, stdin []byte) {
+	c.args, c.stdin = args, stdin
+	c.cmd.Args = append([]string{c.cmd.Args[0], c.script, c.operation}, args...)
+	c.cmd.Stdin = bytes.NewReader(stdin)
+}
+
+// discard releases a call that will not run.
+func (c *teamCoordinationCall) discard() {
+	c.cancel()
+	c.cleanup()
 }
 
 // prepareTeamCoordination snapshots the turn's authority before any work starts:
@@ -518,12 +728,21 @@ func (s *appServerSession) prepareTeamCoordination(arguments map[string]any) (*t
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, teamCoordinationTimeout)
+	timeout, files := teamCoordinationTimeout, 0
+	if operation == "method" {
+		if input, ok := arguments["methodInput"].(map[string]any); ok {
+			list, _ := input["files"].([]any)
+			files = len(list)
+		}
+		timeout = methodTimeout(args[0], files)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	cmd := exec.CommandContext(ctx, toolNode(), append([]string{script, operation}, args...)...)
 	// The helper's own trusted directory, never a workspace the Agent can write.
 	cmd.Dir = filepath.Dir(script)
 	cmd.Env = core.MergeEnv(os.Environ(), append(append([]string(nil), s.extraEnv...),
-		"TOMAKO_TASK_ENV_FILE="+path, "CMO_API="+runtime.CmoAPI))
+		append([]string{"TOMAKO_TASK_ENV_FILE=" + path, "CMO_API=" + runtime.CmoAPI},
+			s.methodEnv(runtime, isMethodSend(arguments))...)...))
 	cmd.Stdin = bytes.NewReader(stdin)
 	cmd.WaitDelay = 2 * time.Second
 	var secrets []string
@@ -534,7 +753,7 @@ func (s *appServerSession) prepareTeamCoordination(arguments map[string]any) (*t
 		}
 	}
 	return &teamCoordinationCall{cmd: cmd, ctx: ctx, cancel: cancel, cleanup: func() { removeTaskRuntimeEnv(path) },
-		operation: operation, secrets: secrets}, nil
+		operation: operation, script: script, args: args, stdin: stdin, secrets: secrets}, nil
 }
 
 // run returns the helper's JSON receipt, or a concise error with Portal's HTTP
@@ -548,6 +767,10 @@ func (c *teamCoordinationCall) run() (string, error) {
 	c.cmd.Stderr = stderr
 	if err := c.cmd.Run(); err != nil {
 		if errors.Is(c.ctx.Err(), context.DeadlineExceeded) {
+			if c.operation == "method" {
+				return "", fmt.Errorf("the method call timed out before an answer arrived. Reads can be repeated; " +
+					"a run or continue may already be accepted, so retry it with the same requestId and content")
+			}
 			return "", fmt.Errorf("team coordination %s timed out before Portal answered. Reads can be repeated; "+
 				"a handoff or message may already be accepted, so read status or retry it once with the same IDs "+
 				"(Portal returns the same plan)", c.operation)
@@ -572,6 +795,7 @@ func (c *teamCoordinationCall) failure(stderr []byte) error {
 		Status  any    `json:"status"`
 		Code    any    `json:"code"`
 		Message string `json:"message"`
+		Data    any    `json:"data"`
 	}
 	line := lastJSONLine(stderr)
 	if line == nil || json.Unmarshal(line, &receipt) != nil || strings.TrimSpace(receipt.Message) == "" {
@@ -585,6 +809,11 @@ func (c *teamCoordinationCall) failure(stderr []byte) error {
 		facts = append(facts, fmt.Sprintf("code %v", receipt.Code))
 	}
 	message := limitRunes(c.redact(strings.Join(strings.Fields(receipt.Message), " ")), 500)
+	if receipt.Data != nil && c.operation == "method" {
+		if data, err := json.Marshal(receipt.Data); err == nil && len(data) <= 2000 {
+			message += " " + c.redact(string(data))
+		}
+	}
 	if len(facts) == 0 {
 		return fmt.Errorf("team coordination %s failed: %s", c.operation, message)
 	}

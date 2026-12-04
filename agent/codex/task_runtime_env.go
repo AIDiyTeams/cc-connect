@@ -91,6 +91,12 @@ func taskRuntimeEnvContent(runtime core.SessionRuntime) (string, error) {
 			"export EMPLOYEE_ID="+shellSingleQuote(employeeID),
 			"export EMPLOYEE_CAPABILITY_ORIGIN="+shellSingleQuote(origin))
 	}
+	if api := runtime.MethodFilesAPI; api != "" {
+		if !productAPIMatchesScope(runtime, api, "/cmo/method-files") {
+			return "", fmt.Errorf("method files API must belong to the task's product")
+		}
+		lines = append(lines, "export METHOD_FILES_API="+shellSingleQuote(api))
+	}
 	if documentToken != "" {
 		lines = append(lines, "export DOCUMENT_CAPABILITY_TOKEN="+shellSingleQuote(documentToken))
 	}

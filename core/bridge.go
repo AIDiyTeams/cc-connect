@@ -544,6 +544,7 @@ func (bp *BridgePlatform) ReportTurnDispatchStatus(
 		"type":        "turn_status",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
+		"turn_no":     rc.TurnNo,
 		"state":       strings.TrimSpace(status.State),
 		"queue_depth": status.QueueDepth,
 	}
@@ -566,6 +567,7 @@ func (bp *BridgePlatform) ReportTurnFailure(
 		"type":        "error",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
+		"turn_no":     rc.TurnNo,
 		"code":        strings.TrimSpace(failure.Code),
 		"error":       strings.TrimSpace(failure.Message),
 	}
@@ -821,6 +823,7 @@ func (bp *BridgePlatform) Reply(ctx context.Context, replyCtx any, content strin
 		"type":        "reply",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
+		"turn_no":     rc.TurnNo,
 		"content":     content,
 		"format":      "text",
 	}
@@ -1211,6 +1214,9 @@ func (bp *BridgePlatform) SendInteraction(ctx context.Context, replyCtx any, req
 		// The person decides on the exact command or change, as in Codex.
 		message["tool_name"] = boundedOpaqueValue(request.ToolName, 64)
 		message["input_preview"] = boundedPreview(request.InputPreview, 4000)
+		if reason := boundedPreview(request.Reason, 1000); reason != "" {
+			message["approval_reason"] = reason
+		}
 	}
 	return bp.server.sendToAdapter(rc.Platform, message)
 }
@@ -1342,6 +1348,7 @@ func replyStreamPayload(rc *bridgeReplyCtx, content string, done bool) map[strin
 		"type":        "reply_stream",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
+		"turn_no":     rc.TurnNo,
 		"delta":       delta,
 		"full_text":   content,
 		"done":        done,
@@ -1706,7 +1713,8 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 		// team_coordination_tool_v1: a runtime cmo_api gives the Agent the typed
 		// tomako_team_coordination tool, so Portal may name it in the prompt.
 		// execution_profile_v1: an unattended runtime gets no tool that waits on a person.
-		"runtime_capabilities": []string{"interaction_text_v1", "turn_steer_v1", "authority_rotation_v1", "output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1"},
+		"runtime_capabilities": []string{"interaction_text_v1", "turn_steer_v1", "authority_rotation_v1", "output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1",
+			"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1"},
 		"instance_id":          bs.instanceID,
 	}); err != nil {
 		slog.Debug("bridge: write register ack failed", "error", err)
@@ -1765,6 +1773,10 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 			adapter.handlePreviewAck(raw)
 		case "structured_result_ack":
 			adapter.handleStructuredResultAck(raw)
+		case "purge_session":
+			go adapter.handlePurgeSession(raw)
+		case "forget_conversation":
+			go adapter.handleForgetConversation(raw)
 		case "ping":
 			if err := writeJSON(conn, &adapter.writeMu, map[string]any{"type": "pong", "ts": time.Now().UnixMilli()}); err != nil {
 				slog.Debug("bridge: write pong failed", "platform", reg.Platform, "error", err)
@@ -1794,6 +1806,7 @@ func (a *bridgeAdapter) handleRespondInteraction(raw json.RawMessage) {
 	var authority *SessionRuntime
 	if response.Runtime != nil {
 		normalized := normalizeSessionRuntime(*response.Runtime)
+		normalized.SealKey = ""
 		authority = &normalized
 	}
 	if err := ref.engine.RespondInteractionTextWithAuthority(response.SessionKey, response.InteractionID,
@@ -1875,6 +1888,10 @@ func (a *bridgeAdapter) handleMessage(raw json.RawMessage) {
 
 	if err := ValidateIsolationKey(m.Runtime.IsolationKey); err != nil {
 		a.sendTurnDispatchRejection(m, "INVALID_ISOLATION", "invalid external conversation scope")
+		return
+	}
+	if err := ValidateSealedRuntime(m.Runtime); err != nil {
+		a.sendTurnDispatchRejection(m, "INVALID_SEALED_SESSION", "invalid sealed session scope")
 		return
 	}
 
@@ -1972,6 +1989,7 @@ func (a *bridgeAdapter) sendTurnDispatchRejection(m bridgeMessage, code, message
 		"type":        "turn_status",
 		"session_key": m.SessionKey,
 		"reply_ctx":   m.ReplyCtx,
+		"turn_no":     max(m.Runtime.TurnNo, 0),
 		"state":       "rejected",
 		"queue_depth": 0,
 		"code":        strings.TrimSpace(code),
@@ -2016,6 +2034,8 @@ func normalizeSessionRuntime(runtime SessionRuntime) SessionRuntime {
 	runtime.TaskAuthorityEnvelopeB64 = boundedSecretValue(runtime.TaskAuthorityEnvelopeB64, 192*1024)
 	// Not a secret, but a malformed API must be dropped whole, never truncated.
 	runtime.CmoAPI = boundedSecretValue(runtime.CmoAPI, 512)
+	runtime.MethodFilesAPI = boundedSecretValue(runtime.MethodFilesAPI, 512)
+	runtime.SkillAllowlist = normalizeSkillAllowlist(runtime.SkillAllowlist)
 	switch strings.ToLower(strings.TrimSpace(runtime.ReasoningEffort)) {
 	case "low", "medium", "high", "xhigh", "max", "ultra":
 		runtime.ReasoningEffort = strings.ToLower(strings.TrimSpace(runtime.ReasoningEffort))
@@ -2101,6 +2121,18 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 	slog.Debug("bridge: card_action", "platform", a.platform, "action", ca.Action, "session_key", ca.SessionKey, "project", ca.Project)
 
 	ref := a.server.resolveEngine(ca.SessionKey, ca.Project)
+	if ca.Action == "act:/stop" {
+		// A control plane may send a stop to every host. One that stops a sealed
+		// session, or that does not know the session, has nothing to show for it.
+		sealed := false
+		for _, each := range a.server.engineRefs() {
+			sealed = each.engine.stopSealedTurns(ca.SessionKey) || sealed
+		}
+		if sealed || ref == nil || !ref.engine.knowsSession(ca.SessionKey) {
+			slog.Debug("bridge: stop handled without a card", "session_key", ca.SessionKey, "sealed", sealed)
+			return
+		}
+	}
 	if ref == nil {
 		return
 	}

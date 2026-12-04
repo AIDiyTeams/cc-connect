@@ -35,6 +35,9 @@ type capabilityBroker struct {
 	server   *http.Server
 	client   *http.Client
 	revision string // protected by session.runtimeMu
+	// direct: commands connect to the socket itself (a desktop session, see
+	// desktop_channel.go) instead of through Codex's proxy relay.
+	direct bool
 }
 
 type brokerRequest struct {
@@ -107,7 +110,9 @@ func (b *capabilityBroker) writeRuntime(runtime core.SessionRuntime) (string, er
 	}
 	content += "\nexport TOMAKO_CAPABILITY_SOCKET=" + shellSingleQuote(b.socket)
 	content += "\nexport TOMAKO_CAPABILITY_REVISION=" + shellSingleQuote(revision) + "\n"
-	content += "export TOMAKO_CAPABILITY_PROXY='1'\n"
+	if !b.direct {
+		content += "export TOMAKO_CAPABILITY_PROXY='1'\n"
+	}
 	path, err := writeTaskRuntimeEnv(b.session.taskRuntimeEnvFile, content)
 	if err == nil {
 		b.revision = revision
@@ -176,6 +181,14 @@ func (b *capabilityBroker) serve(w http.ResponseWriter, r *http.Request) {
 		b.serveWebSearch(w, r)
 		return
 	}
+	if r.Method == http.MethodPost && r.URL.RequestURI() == "/v1/visual-convert" && b.direct {
+		b.serveVisualConvert(w, r)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.RequestURI() == "/v1/visual-asset" && b.direct {
+		b.serveVisualAsset(w, r)
+		return
+	}
 	if r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/portal" {
 		brokerReject(w, http.StatusNotFound)
 		return
@@ -201,6 +214,12 @@ func (b *capabilityBroker) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	endpoint, err := validateBrokerRequest(input, body, runtime, b.origin)
+	if err == nil && b.direct && sendsToMethod(input.Method, endpoint.Path, runtime) {
+		// On a person's own computer, material goes to a cloud method only through
+		// the team tool, which asks the user, keeps the outbound limit and records
+		// what was sent. A command must not send it around all three.
+		err = fmt.Errorf("methods are started and continued with the team tool")
+	}
 	if err != nil {
 		brokerReject(w, http.StatusForbidden)
 		return
@@ -323,6 +342,18 @@ func validateBrokerRequest(input brokerRequest, body []byte, runtime core.Sessio
 		return deny()
 	}
 	return u, nil
+}
+
+var methodRunControlPath = regexp.MustCompile(`^/runs/mr-[0-9a-f]{32}/(stop|clear)$`)
+
+// sendsToMethod reports a write to the product's cloud method API that can carry
+// material: everything but stopping a run and clearing its cloud copy.
+func sendsToMethod(method, path string, runtime core.SessionRuntime) bool {
+	rest, ok := strings.CutPrefix(path, "/api/workspaces/"+runtime.WorkspaceID+"/products/"+runtime.BrandID+"/cmo/methods")
+	if !ok || method == "GET" || (rest != "" && rest[0] != '/') {
+		return false
+	}
+	return !methodRunControlPath.MatchString(rest)
 }
 
 type brokerXSearchRequest struct {
@@ -482,4 +513,148 @@ func (b *capabilityBroker) serveXSearch(w http.ResponseWriter, r *http.Request) 
 	receipt["model"] = "x-search"
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(receipt)
+}
+
+const visualConvertTimeout = 120 * time.Second
+
+// serveVisualConvert lays a desktop session's canvas pages out outside the
+// sandbox. macOS's sandbox stops every Chromium at launch, so the bridge runs the
+// same converter (visual-convert-host.mjs in the shipped tools) with the
+// person's own Chrome, its own sandbox on and JavaScript off. The request
+// carries only the converter's input: no executable, script, file or URL to
+// open. Cloud sessions convert inside their own sandbox and never reach this.
+func (b *capabilityBroker) serveVisualConvert(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Revision string          `json:"revision"`
+		Input    json.RawMessage `json:"input"`
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
+	d.DisallowUnknownFields()
+	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || len(input.Input) == 0 || input.Input[0] != '{' {
+		brokerReject(w, http.StatusBadRequest)
+		return
+	}
+	b.session.runtimeMu.RLock()
+	revision, alive := b.revision, b.session.alive.Load()
+	b.session.runtimeMu.RUnlock()
+	if !alive || revision == "" || input.Revision != revision {
+		brokerReject(w, http.StatusForbidden)
+		return
+	}
+	script := b.session.toolScript("visual-convert-host.mjs")
+	if script == "" {
+		brokerReject(w, http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), visualConvertTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, toolNode(), script)
+	cmd.Dir = filepath.Dir(script)
+	for _, entry := range core.MergeEnv(os.Environ(), b.session.extraEnv) {
+		name, _, _ := strings.Cut(entry, "=")
+		if name == "PATH" || name == "HOME" || name == "LANG" || name == "TZ" || name == "TMPDIR" || name == "TOMAKO_VISUAL_ASSETS_DIR" {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	encoded, _ := json.Marshal(map[string]json.RawMessage{"input": input.Input})
+	cmd.Stdin = bytes.NewReader(encoded)
+	cmd.WaitDelay = 2 * time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		brokerReject(w, http.StatusGatewayTimeout)
+		return
+	}
+	if err != nil {
+		// The converter's own words (a page it cannot lay out, Chrome missing) are what the Agent acts on.
+		message := strings.TrimSpace(stderr.String())
+		if message == "" || len(message) > 2000 {
+			brokerReject(w, http.StatusBadGateway)
+			return
+		}
+		body, _ := json.Marshal(map[string]string{"code": "VISUAL_CONVERT_FAILED", "message": message})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write(body)
+		return
+	}
+	if stdout.Len() > brokerMaxBody || !json.Valid(stdout.Bytes()) {
+		brokerReject(w, http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(stdout.Bytes())
+}
+
+const visualAssetMaxBytes = 20 << 20
+
+// visualAssetURL accepts only the hosts the canvas converter trusts for saved
+// pictures (Skills-OL allowedVisualResource): Tomako's static and OSS hosts and
+// Tomako's own /media/oss/ path.
+func visualAssetURL(raw string) (*url.URL, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Opaque != "" || len(raw) > 4096 {
+		return nil, false
+	}
+	host := strings.ToLower(u.Hostname())
+	switch {
+	case host == "static.tomako.ai" || host == "tomako-public.oss-cn-hongkong.aliyuncs.com":
+		return u, true
+	case (host == "tomako.ai" || strings.HasSuffix(host, ".tomako.ai")) && strings.HasPrefix(u.Path, "/media/oss/") && !strings.Contains(u.Path, ".."):
+		return u, true
+	}
+	return nil, false
+}
+
+// serveVisualAsset downloads a saved canvas picture for a desktop session, whose
+// sandbox has no network of its own (preview, page images and PPTX export draw
+// pictures there). Every redirect must stay on the same hosts.
+func (b *capabilityBroker) serveVisualAsset(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Revision string `json:"revision"`
+		URL      string `json:"url"`
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+	d.DisallowUnknownFields()
+	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF {
+		brokerReject(w, http.StatusBadRequest)
+		return
+	}
+	target, ok := visualAssetURL(input.URL)
+	if !ok {
+		brokerReject(w, http.StatusForbidden)
+		return
+	}
+	b.session.runtimeMu.RLock()
+	revision, alive := b.revision, b.session.alive.Load()
+	b.session.runtimeMu.RUnlock()
+	if !alive || revision == "" || input.Revision != revision {
+		brokerReject(w, http.StatusForbidden)
+		return
+	}
+	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+		if _, ok := visualAssetURL(next.URL.String()); !ok || len(via) >= 5 {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}}
+	request, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target.String(), nil)
+	if err != nil {
+		brokerReject(w, http.StatusBadRequest)
+		return
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		brokerReject(w, http.StatusBadGateway)
+		return
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, visualAssetMaxBytes+1))
+	if err != nil || response.StatusCode != http.StatusOK || len(body) > visualAssetMaxBytes {
+		brokerReject(w, http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	_, _ = w.Write(body)
 }

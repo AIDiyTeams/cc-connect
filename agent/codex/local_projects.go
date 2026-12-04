@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 // Local project folders are directories on a user's own machine that the user
@@ -103,6 +106,75 @@ func parseLocalMachine(opts map[string]any) *localMachine {
 	userCodexHome, _ := opts["local_user_codex_home"].(string)
 	return &localMachine{Name: name, System: strings.TrimSpace(system), ComputerControl: control,
 		PermissionFile: strings.TrimSpace(permissions), UserCodexHome: strings.TrimSpace(userCodexHome)}
+}
+
+var accountHomeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+// accountCodexHome is the one Codex home of an account on this computer: its
+// conversation records and working memory, shared by every product the account
+// works on, as ~/.codex is for Codex. It lies beside the app's state file, like
+// turnChangesDir. Brand workspaces keep the product's own files (outputs, saved
+// facts). Portal names the account on the trusted runtime lane; without it the
+// conversation keeps its brand home.
+func (m *localMachine) accountCodexHome(userID string) string {
+	if m == nil || !filepath.IsAbs(m.PermissionFile) || !accountHomeName.MatchString(userID) {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(m.PermissionFile), "accounts", userID)
+}
+
+// desktopMemoryModel is the catalog model Codex's background memory work names. Portal's
+// desktop memory lane signs the call and decides the model that runs it
+// (Tomako-portal DesktopMemoryLane); this name only gives Codex the model's limits.
+const desktopMemoryModel = "tomako/deepseek-v4-flash-vision-exp"
+
+// usesAccountHome reports whether home is one of this machine's account Codex homes,
+// where Codex keeps the account's working memory.
+func (m *localMachine) usesAccountHome(home string) bool {
+	if m == nil || !filepath.IsAbs(m.PermissionFile) || home == "" {
+		return false
+	}
+	home = filepath.Clean(home)
+	return filepath.Dir(home) == filepath.Join(filepath.Dir(m.PermissionFile), "accounts") &&
+		accountHomeName.MatchString(filepath.Base(home))
+}
+
+// memoryArgs turn on Codex's working memory for a conversation in an account home: after
+// a conversation has been idle for a while Codex summarises it, and later conversations
+// start with what was learned, as in the Codex app.
+func memoryArgs() []string {
+	return []string{"-c", "features.memories=true",
+		"-c", fmt.Sprintf("memories.extract_model=%q", desktopMemoryModel),
+		"-c", fmt.Sprintf("memories.consolidation_model=%q", desktopMemoryModel)}
+}
+
+// adoptThread makes a conversation started under another Codex home resumable
+// from home. The record is linked, not moved, so an older app still finds it.
+func adoptThread(home, previousHome, threadID string) error {
+	if home == "" || previousHome == "" || threadID == "" || threadID == core.ContinueSession ||
+		filepath.Clean(home) == filepath.Clean(previousHome) || findSessionFile(threadID, home) != "" {
+		return nil
+	}
+	source := findSessionFile(threadID, previousHome)
+	if source == "" {
+		return nil
+	}
+	relative, err := filepath.Rel(previousHome, source)
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(home, relative)
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return err
+	}
+	if err := os.Link(source, target); err == nil || os.IsExist(err) {
+		return nil
+	}
+	data, err := os.ReadFile(source)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(target, data, 0o600)
 }
 
 // Link skills into this local brand only. Preserve existing user entries,
@@ -248,7 +320,7 @@ func (s *appServerSession) turnCwd() string {
 // the conversation's chosen folder ("" when it works in Tomako's workspace)
 // and stateDir is Tomako's own workspace. It is prepended to the
 // application's developer instructions on every turn.
-func localMachineInstructions(machine *localMachine, dirs []string, workingDir, stateDir string) string {
+func localMachineInstructions(machine *localMachine, dirs []string, workingDir, stateDir, recordsDir string) string {
 	if machine == nil && len(dirs) == 0 {
 		return ""
 	}
@@ -299,6 +371,15 @@ func localMachineInstructions(machine *localMachine, dirs []string, workingDir, 
 		b.WriteString("Use the project's own tooling and conventions. Commands that need the network or reach outside these folders (installing packages, git push, deploying) ask the user for approval; ")
 		b.WriteString("explain in one sentence what the command will do before asking. Never delete the user's files or rewrite git history unless the user asked for exactly that. ")
 		b.WriteString("Keep Tomako's own files (outputs, notes) out of the user's folders.\n\n")
+		b.WriteString("A process put in the background of a command (`&`, `nohup`) is stopped when that command returns. To leave a dev server or watcher running, start it as its own command: the command tool returns after its yield time and the process keeps running. Confirm in a later command that it is still up before saying it is started.\n\n")
+	}
+
+	if machine != nil && recordsDir != "" {
+		b.WriteString("## Earlier conversations on this computer\n\n")
+		b.WriteString("Every conversation Tomako ran on this computer for this account is recorded under ")
+		b.WriteString(recordsDir)
+		b.WriteString(" (one .jsonl file per conversation, in folders by date), whichever product it was for. ")
+		b.WriteString("When the user refers to something made, run or decided here before and the granted folders do not settle it, search those records before asking.\n\n")
 	}
 
 	if machine != nil && machine.ComputerControl {

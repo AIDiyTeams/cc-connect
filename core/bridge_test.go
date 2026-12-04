@@ -146,7 +146,8 @@ func register(t *testing.T, conn *websocket.Conn, platform string, caps []string
 		t.Fatalf("register failed: %v", ack["error"])
 	}
 	capsOut, _ := ack["runtime_capabilities"].([]any)
-	for _, required := range []string{"output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1", "turn_steer_v1", "interaction_text_v1", "authority_rotation_v1"} {
+	for _, required := range []string{"output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1", "turn_steer_v1", "interaction_text_v1", "authority_rotation_v1",
+		"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1"} {
 		found := false
 		for _, capability := range capsOut {
 			if capability == required {
@@ -658,13 +659,17 @@ func TestBridge_CodexApprovalShowsCommandAndAllowsForConversation(t *testing.T) 
 	}
 
 	sess.events <- Event{Type: EventPermissionRequest, RequestID: `"approve-1"`, ToolName: "Bash",
-		ToolInput: "git push origin main\n(in /Users/a/site)", ToolInputRaw: map[string]any{"command": "git push origin main"}}
+		ToolInput: "git push origin main\n(in /Users/a/site)", ToolInputRaw: map[string]any{"command": "git push origin main"},
+		ApprovalReason: "Publish your finished changes to GitHub?"}
 	request := readMsg(t, conn)
 	if request["type"] != "interaction_requested" || request["kind"] != "approval" {
 		t.Fatalf("request = %#v", request)
 	}
 	if request["tool_name"] != "Bash" || request["input_preview"] != "git push origin main\n(in /Users/a/site)" {
 		t.Fatalf("the person must see the command: %#v", request)
+	}
+	if request["approval_reason"] != "Publish your finished changes to GitHub?" {
+		t.Fatalf("the person must see why the Agent asks: %#v", request)
 	}
 	options, _ := request["options"].([]any)
 	if len(options) != 3 {

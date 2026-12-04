@@ -166,6 +166,7 @@ type appServerSession struct {
 	modelProvider      string
 	extraEnv           []string
 	codexHome          string
+	workingMemory      bool // an account home on a desktop machine: Codex's memories are on
 
 	events chan core.Event
 
@@ -183,9 +184,13 @@ type appServerSession struct {
 	pending   map[int64]chan rpcResponseEnvelope
 	threadMu  sync.Mutex
 	resumeID  string
+	// reloadThread marks resumeID as this process's own loaded thread, which
+	// must be released before thread/resume can rebuild it with new settings.
+	reloadThread bool
 
 	approvalsMu      sync.Mutex
 	pendingApprovals map[string]chan core.PermissionResult
+	approvalsGone    map[string]chan struct{}    // closed when a pending approval is withdrawn; see approval_withdrawal.go
 	detachedHelp     map[string]browserHelpShown // browser help cards shown without pausing the turn, by request id
 
 	threadID atomic.Value
@@ -236,6 +241,11 @@ type appServerSession struct {
 	usage                 *core.UsageReport
 	context               *core.ContextUsage
 	isolationKey          string // immutable startup boundary
+	sealed                bool   // immutable; see sealed_session.go
+	sealedWorkspace       string // the workspace this sealed process is tracked under
+	skillAllowlist        []string
+	exited                chan struct{} // closed once the started process is gone
+	stderr                stderrTail    // last stderr lines, reported when startup fails
 	runtime               core.SessionRuntime
 	taskRuntimeEnvFile    string
 	capabilityBroker      *capabilityBroker
@@ -299,14 +309,26 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 		extraEnv:                     append([]string(nil), extraEnv...),
 		codexHome:                    strings.TrimSpace(codexHome),
 		events:                       make(chan core.Event, 128),
+		exited:                       make(chan struct{}),
 		ctx:                          sessionCtx,
 		cancel:                       cancel,
 		pending:                      make(map[int64]chan rpcResponseEnvelope),
 		pendingApprovals:             make(map[string]chan core.PermissionResult),
 		resumeID:                     resumeID,
 		developerInstructionsManaged: resumeID != "" && resumeID != core.ContinueSession,
+		workingMemory:                machine.usesAccountHome(codexHome),
 	}
 	s.alive.Store(true)
+	if len(startupRuntime) > 0 {
+		// The scope this process is started with; another scope needs another process.
+		s.sealed = startupRuntime[0].Sealed
+		s.sealedWorkspace = filepath.Clean(workDir)
+		s.skillAllowlist = startupRuntime[0].SkillAllowlist
+		if s.permissionsProfile == "" && (s.sealed || s.skillAllowlist != nil) {
+			cancel()
+			return nil, fmt.Errorf("codex: a sealed or skill-scoped session requires a fenced workspace")
+		}
+	}
 	// Bind a stable, initially empty authority file before the first start or
 	// eager resume. Codex ignores config overrides when resuming a loaded
 	// thread; a second resume cannot add the shell environment after the fact.
@@ -330,6 +352,17 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 			removeTaskRuntimeEnv(s.taskRuntimeEnvFile)
 			cancel()
 			return nil, err
+		}
+	}
+	if machine != nil && !brokerRequired {
+		// See desktop_channel.go. Without the channel the session keeps its
+		// previous behavior: platform tools escalate to an approval card.
+		if broker, err := newCapabilityBroker(s); err != nil {
+			slog.Warn("codex: desktop Tomako channel unavailable", "error", err)
+		} else {
+			broker.direct = true
+			s.capabilityBroker = broker
+			s.securityStartupArgs = desktopChannelStartupArgs(broker.socket)
 		}
 	}
 
@@ -364,7 +397,11 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 	if brokerRequired {
 		scratch := s.prepareConversationScratch(time.Now())
 		if scratch == "" {
-			scratch = filepath.Join(workDir, ".tmp", "tasks", filepath.Base(filepath.Dir(s.taskRuntimeEnvFile)))
+			name := filepath.Base(filepath.Dir(s.taskRuntimeEnvFile))
+			if s.sealed {
+				name = sealedScratchName
+			}
+			scratch = filepath.Join(workDir, ".tmp", "tasks", name)
 			err = prepareConversationScratchDir(scratch, time.Now())
 		}
 		if err == nil {
@@ -373,12 +410,12 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 				sharedDir, err = filepath.EvalSymlinks(sharedDir)
 			}
 			workbench := strings.TrimSpace(s.runtime.ChatSessionID) != ""
-			var excluded []string
+			var skills skillScope
 			if err == nil {
-				excluded, err = workbenchExcludedSkillPaths(sharedDir, workbench)
+				skills, err = skillScopeFor(s.runtime, sharedDir)
 			}
 			if err == nil {
-				s.securityStartupArgs, err = workspaceSecurityStartupArgs(s.permissionsProfile, workDir, scratch, filepath.Dir(s.taskRuntimeEnvFile), sharedDir, excluded...)
+				s.securityStartupArgs, err = scopedWorkspaceSecurityArgs(s.permissionsProfile, workDir, scratch, filepath.Dir(s.taskRuntimeEnvFile), sharedDir, skills)
 				s.workbenchSkillScope = &workbench
 			}
 		}
@@ -412,6 +449,7 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 
 	initializeStartedAt := time.Now()
 	if err := s.initialize(); err != nil {
+		err = s.startupFailure(err)
 		_ = s.Close()
 		return nil, err
 	}
@@ -467,6 +505,11 @@ func (s *appServerSession) startupArgs() []string {
 		// leading developer message; see prompt_cache.go.
 		args = append(args, "-c", "skills.bundled.enabled=false")
 	}
+	if s.sealed {
+		args = append(args, sealedStartupArgs()...)
+	} else if s.workingMemory {
+		args = append(args, memoryArgs()...)
+	}
 	args = append(args, s.securityStartupArgs...)
 	return args
 }
@@ -506,6 +549,9 @@ func (s *appServerSession) connect(args []string) error {
 	s.cmd = cmd
 	s.stdin = stdin
 	s.procMu.Unlock()
+	if s.sealed {
+		trackSealedProcess(s)
+	}
 
 	slog.Info("codex app-server session started", "transport", "stdio", "pid", cmd.Process.Pid, "work_dir", s.workDir)
 
@@ -551,6 +597,9 @@ func (s *appServerSession) initialize() error {
 func (s *appServerSession) ensureThread(resumeID string) error {
 	startedAt := time.Now()
 	if resumeID != "" && resumeID != core.ContinueSession {
+		if err := s.checkSealedThread(resumeID); err != nil {
+			return err
+		}
 		params := s.threadRequestParams()
 		params["threadId"] = resumeID
 		params["persistExtendedHistory"] = true
@@ -563,6 +612,9 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 			return fmt.Errorf("codex app-server resume returned empty thread id")
 		}
 		if s.resumedResearchProfileChanged(resp.Thread.ID, resp.Thread.Path) {
+			if s.sealed {
+				return fmt.Errorf("codex: a sealed session's tool profile changed")
+			}
 			// Portal supplies the current conversation/product context. A fresh
 			// thread restores the correct tools without rewriting the old history.
 			slog.Info("codex app-server research profile changed; starting current tool scope", "thread_id", resp.Thread.ID)
@@ -607,10 +659,20 @@ func (s *appServerSession) ensureThreadForSend() error {
 	if s.CurrentSessionID() != "" {
 		return nil
 	}
+	if s.reloadThread && s.resumeID != "" {
+		// The app-server ignores new settings for a loaded thread that still has
+		// a subscriber; once released, thread/resume reloads it from its history.
+		if err := s.request("thread/unsubscribe", map[string]any{"threadId": s.resumeID}, nil); err != nil {
+			slog.Warn("codex app-server: release thread before reload failed", "thread_id", s.resumeID, "error", err)
+		}
+	}
+	// A failed resume keeps resumeID, so the next message retries the same
+	// thread rather than silently starting an empty one.
 	if err := s.ensureThread(s.resumeID); err != nil {
 		return fmt.Errorf("codex app-server initialize thread: %w", err)
 	}
 	s.resumeID = ""
+	s.reloadThread = false
 	if err := s.refreshUsage(context.Background()); err != nil {
 		slog.Debug("codex app-server: initial rate limit fetch failed", "error", err)
 	}
@@ -730,6 +792,11 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 			params["sandbox"] = sandbox
 		}
 	}
+	if s.permissionsProfile == "" && s.capabilityBroker != nil {
+		// The desktop channel exists only in a session that starts in workspace
+		// mode (desktop_channel.go); every turn then applies the person's mode.
+		params["sandbox"] = "workspace-write"
+	}
 	if len(s.localProjectDirs) > 0 && params["sandbox"] == "workspace-write" {
 		roots := append([]string(nil), s.localProjectDirs...)
 		// The working folder may be a granted project; Tomako's own workspace
@@ -769,7 +836,7 @@ func (s *appServerSession) applyThreadRuntimeState(workDir, model string, effort
 		s.model = m
 	}
 	if forced := strings.TrimSpace(s.runtime.ReasoningEffort); forced != "" {
-		s.effort = normalizeRuntimeReasoningEffort(forced)
+		s.effort = normalizeRuntimeReasoningEffort(competitorDiscoveryEffort(s.runtime.Scene, forced))
 	} else {
 		s.effort = normalizeRuntimeReasoningEffort(stringValue(effort))
 	}
@@ -960,6 +1027,9 @@ func (s *appServerSession) SetSessionRuntime(runtime core.SessionRuntime) error 
 	if runtime.IsolationKey != s.isolationKey {
 		return fmt.Errorf("codex: conversation isolation changed; start a new session")
 	}
+	if runtime.Sealed != s.sealed || !sameSkillAllowlist(runtime.SkillAllowlist, s.skillAllowlist) {
+		return fmt.Errorf("codex: session scope changed; start a new session")
+	}
 
 	if !s.alive.Load() {
 		return fmt.Errorf("session is closed")
@@ -996,7 +1066,7 @@ func (s *appServerSession) SetSessionRuntime(runtime core.SessionRuntime) error 
 		s.model = model
 	}
 	if effort := strings.TrimSpace(runtime.ReasoningEffort); effort != "" {
-		s.effort = normalizeRuntimeReasoningEffort(effort)
+		s.effort = normalizeRuntimeReasoningEffort(competitorDiscoveryEffort(runtime.Scene, effort))
 	}
 	s.webSearch = normalizeWebSearch(runtime.WebSearch)
 	reasoningCapabilityChanged := previousReasoningCapability != needsReasoningCapability(s.model, s.effort)
@@ -1024,9 +1094,21 @@ func (s *appServerSession) SetSessionRuntime(runtime core.SessionRuntime) error 
 	}
 	s.archiveMu.Unlock()
 	s.threadMu.Lock()
-	if s.CurrentSessionID() != "" && (s.threadBrandTools != wantsBrandTools || s.threadArchiveTools != wantsArchiveTools || s.threadVoiceTools || s.isUserVoiceJudgmentRuntime() || searchChanged || profileChanged || reasoningCapabilityChanged) {
-		s.threadID.Store("")
-		s.resumeID = ""
+	if current := s.CurrentSessionID(); current != "" {
+		switch {
+		case s.threadBrandTools != wantsBrandTools || s.threadArchiveTools != wantsArchiveTools || s.threadVoiceTools || s.isUserVoiceJudgmentRuntime() || searchChanged || profileChanged:
+			s.threadID.Store("")
+			s.resumeID = ""
+			s.reloadThread = false
+		case reasoningCapabilityChanged:
+			// Switching between models with and without the reasoning capability
+			// (e.g. GPT and Claude) changes a thread-level setting. Rebuild the
+			// same thread with it instead of starting an empty one: a new thread
+			// made the Agent forget the conversation after a model switch.
+			s.threadID.Store("")
+			s.resumeID = current
+			s.reloadThread = true
+		}
 	}
 	s.threadMu.Unlock()
 	return nil
@@ -1133,7 +1215,11 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 		if dir, err := resolveWorkingDir(s.localMachine, s.localProjectDirs, s.runtime.WorkingDir, s.workDir); err == nil && dir != s.workDir {
 			workingDir = dir
 		}
-		local = localMachineInstructions(s.localMachine, s.localProjectDirs, workingDir, s.workDir)
+		records := ""
+		if s.codexHome != "" {
+			records = filepath.Join(s.codexHome, "sessions")
+		}
+		local = localMachineInstructions(s.localMachine, s.localProjectDirs, workingDir, s.workDir, records)
 	}
 	// A desktop machine always describes itself, even on turns where the
 	// application sends no policy of its own.
@@ -1150,7 +1236,7 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 		policy = imageFramingInstructions + "\n\n" + imageSchedulingInstructions + "\n\n" + policy
 	}
 	if s.runtime.ToolProfile != core.ToolProfilePublicResearch && s.runtime.CmoAPI != "" && !s.threadTeamTool.Load() {
-		policy = teamCoordinationHelperFallback + "\n\n" + policy
+		policy = teamCoordinationHelperFallback(s.localMachine != nil) + "\n\n" + policy
 	}
 	if policy != "" {
 		prefix := defaultModePrefix
@@ -1289,6 +1375,7 @@ func (s *appServerSession) RespondPermission(requestID string, result core.Permi
 	case ch <- result:
 	default:
 	}
+	s.forgetApprovalWithdrawal(requestID)
 	return nil
 }
 
@@ -1359,14 +1446,12 @@ func (s *appServerSession) handleMcpElicitation(rawID json.RawMessage, paramsRaw
 		ToolInput: toolInput, ToolInputRaw: map[string]any{"server": params.ServerName}})
 
 	go func() {
-		timer := time.NewTimer(5 * time.Minute)
-		defer timer.Stop()
+		// The card stays answerable for as long as the user takes: a private
+		// time limit here declined on their behalf while the card still showed.
 		var result core.PermissionResult
 		select {
 		case result = <-ch:
 		case <-s.ctx.Done():
-			result = core.PermissionResult{Behavior: "deny"}
-		case <-timer.C:
 			result = core.PermissionResult{Behavior: "deny"}
 		}
 		s.approvalsMu.Lock()
@@ -1446,10 +1531,13 @@ func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method s
 		return
 	}
 
-	toolName, toolInput := method, appServerJSON(params)
+	toolName, toolInput, approvalReason := method, appServerJSON(params), ""
 	switch method {
 	case "item/commandExecution/requestApproval":
 		toolName = "Bash"
+		// The Agent's own explanation (its escalation justification) is what the person can judge;
+		// the command and folder below stay available for whoever wants the exact detail.
+		approvalReason, _ = params["reason"].(string)
 		if cmd, _ := params["command"].(string); cmd != "" {
 			toolInput = cmd
 			if cwd, _ := params["cwd"].(string); cwd != "" {
@@ -1470,22 +1558,21 @@ func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method s
 
 	s.flushPendingAsThinking()
 	s.emit(core.Event{
-		Type:         core.EventPermissionRequest,
-		RequestID:    requestID,
-		ToolName:     toolName,
-		ToolInput:    toolInput,
-		ToolInputRaw: params,
+		Type:           core.EventPermissionRequest,
+		RequestID:      requestID,
+		ToolName:       toolName,
+		ToolInput:      toolInput,
+		ToolInputRaw:   params,
+		ApprovalReason: strings.TrimSpace(approvalReason),
 	})
 
 	go func() {
-		timer := time.NewTimer(5 * time.Minute)
-		defer timer.Stop()
+		// The card stays answerable for as long as the user takes: a private
+		// time limit here declined on their behalf while the card still showed.
 		var result core.PermissionResult
 		select {
 		case result = <-ch:
 		case <-s.ctx.Done():
-			result = core.PermissionResult{Behavior: "deny"}
-		case <-timer.C:
 			result = core.PermissionResult{Behavior: "deny"}
 		}
 		s.approvalsMu.Lock()
@@ -1525,14 +1612,12 @@ func (s *appServerSession) handlePermissionsApproval(rawID json.RawMessage, para
 	})
 
 	go func() {
-		timer := time.NewTimer(5 * time.Minute)
-		defer timer.Stop()
+		// The card stays answerable for as long as the user takes: a private
+		// time limit here declined on their behalf while the card still showed.
 		var result core.PermissionResult
 		select {
 		case result = <-ch:
 		case <-s.ctx.Done():
-			result = core.PermissionResult{Behavior: "deny"}
-		case <-timer.C:
 			result = core.PermissionResult{Behavior: "deny"}
 		}
 		s.approvalsMu.Lock()
@@ -1720,13 +1805,8 @@ func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRa
 		return
 	}
 	if params.Tool == teamCoordinationToolName {
-		call, err := s.prepareTeamCoordination(params.Arguments)
-		if err != nil {
-			s.writeDynamicToolResponse(rawID, false, err.Error())
-			return
-		}
 		go func() {
-			result, err := call.run()
+			result, err := s.runTeamTool(params.CallID, params.Arguments)
 			if err != nil {
 				s.writeDynamicToolResponse(rawID, false, err.Error())
 				return
@@ -2686,6 +2766,7 @@ func (s *appServerSession) rejectPendingApprovals(err error) {
 	defer s.approvalsMu.Unlock()
 	for id, ch := range s.pendingApprovals {
 		delete(s.pendingApprovals, id)
+		s.markApprovalWithdrawnLocked(id)
 		select {
 		case ch <- core.PermissionResult{Behavior: "deny"}:
 		default:
@@ -2755,6 +2836,9 @@ func (s *appServerSession) Alive() bool {
 func (s *appServerSession) Close() error {
 	s.alive.Store(false)
 	s.capabilityBroker.close()
+	if s.sealed {
+		s.endSealedProcess()
+	}
 	s.runtimeMu.Lock()
 	removeTaskRuntimeEnv(s.taskRuntimeEnvFile)
 	s.taskRuntimeEnvFile = ""
@@ -2868,9 +2952,10 @@ func (s *appServerSession) stderrLoop(r io.Reader) {
 	scanner.Buffer(buf, 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		if line == "" || s.sealed {
 			continue
 		}
+		s.stderr.add(line)
 		slog.Debug("codex app-server stderr", "line", line)
 	}
 	if err := scanner.Err(); err != nil && s.ctx.Err() == nil {
@@ -2889,6 +2974,7 @@ func (s *appServerSession) waitLoop() {
 	}
 
 	err := cmd.Wait()
+	close(s.exited)
 	if s.ctx.Err() == nil && err != nil {
 		slog.Warn("codex app-server exited unexpectedly", "error", err)
 		s.emitError(fmt.Errorf("codex app-server exited: %w", err))
@@ -3042,6 +3128,9 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 				s.emit(core.Event{Type: core.EventPlanUpdate, ProgressTasks: tasks})
 			}
 		}
+
+	case "serverRequest/resolved":
+		s.handleServerRequestResolved(paramsRaw)
 
 	case "thread/status/changed":
 		// Idle describes thread activity, not success. Only turn/completed
