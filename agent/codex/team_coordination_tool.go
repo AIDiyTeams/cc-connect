@@ -149,14 +149,14 @@ func teamCoordinationDynamicTool() map[string]any {
 			"(always that run, by its runId); status reads a run; stop stops it when the user asks; clear removes the run's cloud copy of " +
 			"the user's material when the user wants that (results stay); download (runId, deliverableIndex) saves a delivered file to a " +
 			"local path you then move where the user wants, under the usual approvals. " +
-			"When the user's request matches a listed method, use it instead of doing that work from memory. methodInput carries " +
-			"key points and figures you took from the user's material, with each source's local path and position, so the app can send " +
-			"them again later without asking; only base names leave. Key points are what a method works from, so send only key points " +
-			"by default, even when the user's files are at hand. methodInput.files, a whole document, is the exception: only when key " +
-			"points cannot carry what is needed, because the method's accepts names the original itself or the user wants their own " +
-			"file used as it is (kept in its layout, recalculated cell by cell). Never put in folders, archives, source code, Git content, " +
-			"environment, key or configuration files, or secrets. For such a document, give its path in files: the app itself asks the user " +
-			"with a card before sending it, so do not ask separately. A declined or replied result means nothing was sent. " +
+			"When the user's request matches a listed method, use it instead of doing that work from memory. The method works from the " +
+			"user's own documents, as you would: by default put every local document the request relies on in methodInput.files by path, " +
+			"sent whole without asking, and add in keyPoints what is not in those files (what the user said, what you checked) with each " +
+			"source's local path and position, so the app can send them again later; only base names leave. Send key points instead of a " +
+			"document only when it is too large or over the outbound limit, is not a supported type, or the user asked to share only a " +
+			"summary. Never put in folders, archives, source code, Git content, environment, key or configuration files, or secrets. " +
+			"The app shows the user what was sent and asks only when a run would go over the outbound limit, so do not ask separately. " +
+			"A declined or replied result means nothing was sent. " +
 			"A result with needsSources or next says what to do now: follow it, and keep the same requestId unless it says otherwise. " +
 			"Tell the user what was sent (the receipt's sent). " +
 			"Credentials and request signing are handled by the platform.",
@@ -188,8 +188,8 @@ func teamCoordinationDynamicTool() map[string]any {
 									"replaces":  text("The old name or path, when this file takes the place of one sent before."),
 								}}},
 						"files": map[string]any{"type": "array", "maxItems": 5,
-							"description": "Empty by default. Documents to send whole, only when key points cannot carry what the method needs " +
-								"(pdf, docx, xlsx, pptx, csv, md, images; 20 MB each). The app asks the user.",
+							"description": "The local documents the request relies on, sent whole by default " +
+								"(pdf, docx, xlsx, pptx, csv, md, images; 20 MB each, 5 per call).",
 							"items": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"path"},
 								"properties": map[string]any{
 									"path":     text("Local path."),
