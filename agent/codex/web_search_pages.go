@@ -30,13 +30,10 @@ func (s *appServerSession) readSearchResults(items []webSearchItem, count int) s
 	if len(urls) == 0 {
 		return "No public result could be read. Index snippets alone do not verify facts."
 	}
-	release, err := acquireWebInventorySlot(s.ctx)
-	if err != nil {
-		return "Original-page reads unavailable. Index snippets alone do not verify facts."
-	}
-	defer release()
+	// Direct HTTP only, on the shared direct-read pool and page cache: the
+	// browser slots and the hosted crawler stay with single-page reads.
 	args := append([]string{script, "--format=agent", "--render=never", "--max-chars=3000"}, urls...)
-	body, truncated, err := s.runWebReader(args, webReadOutputLimit)
+	body, truncated, _, err := s.runDirectRead(args, webReadOutputLimit, nil)
 	if err != nil {
 		return fmt.Sprintf("Original-page reads failed for %s: %v. Index snippets alone do not verify facts.", strings.Join(urls, ", "), err)
 	}

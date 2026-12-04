@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -19,49 +20,9 @@ const webReadToolName = "tomako_read_web_page"
 
 const (
 	webReadTimeout     = 45 * time.Second
-	webReadQueueWait   = 30 * time.Second
+	webReadQueueWait   = 30 * time.Second // web inventory batches only
 	webReadOutputLimit = 128 * 1024
 )
-
-// A read may start a headless browser, and the bridge host is small and shared
-// by several conversations, so reads queue process-wide.
-var webReadSlots = make(chan struct{}, 2)
-
-// Serialize whole browser-capable reader claims and release partial claims on
-// cancellation. Direct-HTTP inventories use their own bounded batch budget.
-var webReadAdmission = make(chan struct{}, 1)
-
-func acquireWebReadSlots(ctx context.Context, count int) (func(), error) {
-	ctx, cancel := context.WithTimeout(ctx, webReadQueueWait)
-	defer cancel()
-	select {
-	case webReadAdmission <- struct{}{}:
-		defer func() { <-webReadAdmission }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	held := 0
-	release := func() {
-		for held > 0 {
-			<-webReadSlots
-			held--
-		}
-	}
-	for held < count {
-		select {
-		case webReadSlots <- struct{}{}:
-			held++
-		case <-ctx.Done():
-			release()
-			return nil, ctx.Err()
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		release()
-		return nil, err
-	}
-	return release, nil
-}
 
 // The reader handles untrusted pages, so it receives only what Node and the
 // browser need, never the bridge's provider keys or a session's capability tokens.
@@ -224,16 +185,9 @@ func (s *appServerSession) readWebPage(arguments map[string]any) (string, error)
 	if start, ok := nonNegativeInt(arguments["start"]); ok && start > 0 {
 		args = append(args, fmt.Sprintf("--start=%d", start))
 	}
-	if render, _ := arguments["render"].(bool); render {
-		args = append(args, "--render=always")
-	}
+	render, _ := arguments["render"].(bool)
 
-	release, err := s.acquireWebReader()
-	if err != nil {
-		return "", err
-	}
-	defer release()
-	output, truncated, err := s.runWebReader(args, webReadOutputLimit)
+	output, truncated, err := s.readPage(script, parsed.String(), args[2:], render, webReadOutputLimit)
 	if err != nil {
 		return "", err
 	}
@@ -244,27 +198,29 @@ func (s *appServerSession) readWebPage(arguments map[string]any) (string, error)
 	return output, nil
 }
 
-func (s *appServerSession) acquireWebReader() (func(), error) {
-	release, err := acquireWebReadSlots(s.ctx, 1)
-	if err != nil {
-		if s.ctx.Err() != nil {
-			return nil, s.ctx.Err()
-		}
-		return nil, fmt.Errorf("the web page reader is busy; try again shortly")
-	}
-	return release, nil
-}
-
 // runWebReader runs one reader process in the session scratch with a
 // credential-free environment and returns its trimmed output.
 func (s *appServerSession) runWebReader(args []string, limit int) (string, bool, error) {
+	output, truncated, code, err := s.runWebReaderProcess(args, limit, nil)
+	if err == nil && code != 0 {
+		err = fmt.Errorf("the web page reader stopped before reading the page")
+	}
+	return output, truncated, err
+}
+
+// runWebReaderProcess also returns the reader's render-needed exit code
+// (webReadRenderNeededExit) as a result rather than an error.
+func (s *appServerSession) runWebReaderProcess(args []string, limit int, stdin []byte) (string, bool, int, error) {
 	ctx, cancel := context.WithTimeout(s.ctx, webReadTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, toolNode(), args...)
 	cmd.Dir = s.workDir
 	cmd.Env = webReadEnv()
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	if s.permissionsProfile != "" && s.sandboxScratchDir == "" {
-		return "", false, fmt.Errorf("web reader session scratch is unavailable")
+		return "", false, 0, fmt.Errorf("web reader session scratch is unavailable")
 	}
 	if s.sandboxScratchDir != "" {
 		// The trusted session setup owns this directory; model arguments cannot select it.
@@ -277,19 +233,23 @@ func (s *appServerSession) runWebReader(args []string, limit int) (string, bool,
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
-			return "", false, fmt.Errorf("reading the page timed out; facts from it remain unverified")
+			return "", false, 0, fmt.Errorf("reading the page timed out; facts from it remain unverified")
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == webReadRenderNeededExit {
+			return strings.TrimSpace(stdout.String()), false, webReadRenderNeededExit, nil
 		}
 		message := strings.TrimSpace(stderr.String())
 		if message == "" {
 			message = err.Error()
 		}
-		return "", false, fmt.Errorf("the web page reader failed: %s", limitRunes(message, 300))
+		return "", false, 0, fmt.Errorf("the web page reader failed: %s", limitRunes(message, 300))
 	}
 	output := strings.TrimSpace(stdout.String())
 	if output == "" {
-		return "", false, fmt.Errorf("the web page reader returned nothing")
+		return "", false, 0, fmt.Errorf("the web page reader returned nothing")
 	}
-	return output, stdout.truncated, nil
+	return output, stdout.truncated, 0, nil
 }
 
 // webReadPublicActivity shows a page read in the conversation the way native web

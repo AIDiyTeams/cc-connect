@@ -170,22 +170,14 @@ func (s *appServerSession) answerWebPageQuestion(target *url.URL, script string,
 // readWebWindows reads consecutive windows of the same page version. The first
 // read may fetch or render; the rest come from the reader's short-lived cache.
 func (s *appServerSession) readWebWindows(script, address string, start int, render bool) ([]webReadWindow, error) {
-	release, err := s.acquireWebReader()
-	if err != nil {
-		return nil, err
-	}
-	defer release()
 	var windows []webReadWindow
 	next := start
 	for len(windows) < webReadQuestionWindows {
-		args := []string{script, address, "--format=json", fmt.Sprintf("--max-chars=%d", webReadQuestionWindowChars)}
+		extra := []string{"--format=json", fmt.Sprintf("--max-chars=%d", webReadQuestionWindowChars)}
 		if next > 0 {
-			args = append(args, fmt.Sprintf("--start=%d", next))
+			extra = append(extra, fmt.Sprintf("--start=%d", next))
 		}
-		if render {
-			args = append(args, "--render=always")
-		}
-		output, truncated, err := s.runWebReader(args, webReadQuestionOutputLimit)
+		output, truncated, err := s.readPage(script, address, extra, render, webReadQuestionOutputLimit)
 		if err != nil {
 			if len(windows) > 0 {
 				break
