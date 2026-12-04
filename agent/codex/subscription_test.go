@@ -120,6 +120,35 @@ trust_level = "trusted"
 	}
 }
 
+func TestSubscriptionTurnRunsAtThePersonsEffortNotTheTomakoModels(t *testing.T) {
+	plan := subscriptionRuntime("42")
+	plan.ReasoningEffort = "max"
+	s := &appServerSession{subscription: true, runtime: plan, effort: "low"}
+	s.alive.Store(true)
+	plan.SubscriptionReasoningEffort = "xhigh"
+	if err := s.SetSessionRuntime(plan); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.turnStartParams("t", nil)["effort"]; got != "xhigh" {
+		t.Fatalf("chosen effort = %v", got)
+	}
+	plan.SubscriptionReasoningEffort = ""
+	if err := s.SetSessionRuntime(plan); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.turnStartParams("t", nil)["effort"]; ok {
+		t.Fatalf("no choice must leave the official default, sent %v", got)
+	}
+	s.applyThreadRuntimeState("", "gpt-6.2-sol", nil)
+	if s.effort != "" {
+		t.Fatalf("Tomako's effort reached the plan: %q", s.effort)
+	}
+	tomako := core.SessionRuntime{UserID: "42", GatewayModel: "tomako/x", ReasoningEffort: "max", SubscriptionReasoningEffort: "low"}
+	if tomako.ExecutionEffort() != "max" {
+		t.Fatalf("a Tomako turn's effort = %q", tomako.ExecutionEffort())
+	}
+}
+
 func TestSubscriptionSessionKeepsItsFundingAndSendsNoTomakoMetadata(t *testing.T) {
 	s := &appServerSession{subscription: true, runtime: subscriptionRuntime("42")}
 	if md := s.responsesAPIClientMetadata(); md != nil {
@@ -188,7 +217,11 @@ done
 	if err != nil {
 		t.Fatal(err)
 	}
-	session, err := a.(*Agent).StartSessionWithRuntime(context.Background(), "", subscriptionRuntime("42"))
+	// The Tomako model's frozen effort is for helper calls; the plan's model
+	// runs at the effort the person chose for it.
+	planRuntime := subscriptionRuntime("42")
+	planRuntime.ReasoningEffort, planRuntime.SubscriptionReasoningEffort = "max", "high"
+	session, err := a.(*Agent).StartSessionWithRuntime(context.Background(), "", planRuntime)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +232,8 @@ done
 	}
 	args := strings.Join(s.cmd.Args, " ")
 	if strings.Contains(args, "model_provider") || strings.Contains(args, "openai_base_url") || strings.Contains(args, "model_catalog_json") ||
-		strings.Contains(args, "memories.extract_model") || !strings.Contains(args, `model="gpt-6.2-sol"`) {
+		strings.Contains(args, "memories.extract_model") || !strings.Contains(args, `model="gpt-6.2-sol"`) ||
+		!strings.Contains(args, `model_reasoning_effort="high"`) {
 		t.Fatalf("official Codex args = %s", args)
 	}
 	config, err := os.ReadFile(filepath.Join(subHome, "config.toml"))

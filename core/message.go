@@ -300,9 +300,13 @@ type SessionRuntime struct {
 	ResearchExternalData bool `json:"research_external_data,omitempty"`
 	// ModelFunding, SubscriptionHarness and SubscriptionModel mark a desktop turn
 	// whose model runs on the person's own subscription; see subscription.go.
-	ModelFunding        string `json:"model_funding,omitempty"`
-	SubscriptionHarness string `json:"subscription_harness,omitempty"`
-	SubscriptionModel   string `json:"subscription_model,omitempty"`
+	// SubscriptionReasoningEffort is the effort the person chose from the
+	// levels that model's official program lists; empty keeps that program's
+	// own default. ReasoningEffort above stays the frozen Tomako model's.
+	ModelFunding                string `json:"model_funding,omitempty"`
+	SubscriptionHarness         string `json:"subscription_harness,omitempty"`
+	SubscriptionModel           string `json:"subscription_model,omitempty"`
+	SubscriptionReasoningEffort string `json:"subscription_reasoning_effort,omitempty"`
 }
 
 const ToolProfilePublicResearch = "public_research"

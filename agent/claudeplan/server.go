@@ -51,6 +51,7 @@ type options struct {
 	own    bool
 	mcp    map[string]map[string]any // from `-c mcp_servers.<name>.<key>=<toml>`
 	model  string
+	effort string // claude --effort: one of the levels its model list offers; empty = claude's default
 	limits string // file the plan's latest usage readings go to (limits.go)
 }
 
@@ -94,8 +95,8 @@ func parseArgs(args []string) (options, error) {
 	return opts, nil
 }
 
-// applyOverride keeps the overrides that mean something to claude: the model
-// and the MCP servers the desktop app declares (mcp_servers.<name>.<key>).
+// applyOverride keeps the overrides that mean something to claude: the model,
+// its effort and the MCP servers the desktop app declares (mcp_servers.<name>.<key>).
 func (o *options) applyOverride(kv string) {
 	key, raw, ok := strings.Cut(kv, "=")
 	if !ok {
@@ -107,6 +108,10 @@ func (o *options) applyOverride(kv string) {
 	}
 	if key == "model" {
 		o.model, _ = value.(string)
+		return
+	}
+	if key == "model_reasoning_effort" {
+		o.effort, _ = value.(string)
 		return
 	}
 	rest, found := strings.CutPrefix(key, "mcp_servers.")
@@ -214,6 +219,7 @@ type server struct {
 	thread       string
 	cwd          string
 	model        string
+	effort       string
 	mode         string
 	tools        []tool
 	promptFile   string
@@ -239,7 +245,7 @@ type tokenUsage struct {
 }
 
 func newServer(opts options, out io.Writer) *server {
-	return &server{opts: opts, out: out, waiting: map[int64]chan json.RawMessage{}, toolItems: map[string]map[string]any{}, model: opts.model}
+	return &server{opts: opts, out: out, waiting: map[int64]chan json.RawMessage{}, toolItems: map[string]map[string]any{}, model: opts.model, effort: opts.effort}
 }
 
 // ── client side (the bridge, speaking app-server JSON-RPC) ──────────────────
@@ -331,7 +337,14 @@ func (s *server) handleRequest(id json.RawMessage, method string, raw json.RawMe
 			s.fail(id, -32000, err.Error())
 			return
 		}
-		s.reply(id, map[string]any{"thread": map[string]any{"id": thread}, "model": s.model})
+		s.mu.Lock()
+		model, effort := s.model, s.effort
+		s.mu.Unlock()
+		reply := map[string]any{"thread": map[string]any{"id": thread}, "model": model, "reasoningEffort": nil}
+		if effort != "" {
+			reply["reasoningEffort"] = effort
+		}
+		s.reply(id, reply)
 		s.notify("thread/started", map[string]any{"thread": map[string]any{"id": thread}})
 	case "thread/inject_items":
 		s.injectItems(params)
@@ -396,6 +409,11 @@ func (s *server) launch(resume bool, params map[string]any) (string, error) {
 	if model, _ := params["model"].(string); model != "" {
 		s.model = model
 	}
+	if config, _ := params["config"].(map[string]any); config != nil {
+		if effort, _ := config["model_reasoning_effort"].(string); effort != "" {
+			s.effort = effort
+		}
+	}
 	s.tools = parseTools(params["dynamicTools"])
 	s.mode = permissionMode(params["approvalPolicy"], params["sandbox"])
 	instructions, _ := params["developerInstructions"].(string)
@@ -407,6 +425,9 @@ func (s *server) launch(resume bool, params map[string]any) (string, error) {
 		"--disallowedTools", strings.Join(disallowedTools, ",")}
 	if s.model != "" {
 		args = append(args, "--model", s.model)
+	}
+	if s.effort != "" {
+		args = append(args, "--effort", s.effort)
 	}
 	if s.mode != "" {
 		args = append(args, "--permission-mode", s.mode)
@@ -601,6 +622,11 @@ func (s *server) startTurn(params map[string]any) (string, error) {
 	if modelChanged {
 		s.model = model
 	}
+	effort, _ := params["effort"].(string)
+	effortChanged := effort != "" && effort != s.effort
+	if effortChanged {
+		s.effort = effort
+	}
 	s.mu.Unlock()
 
 	if modeChanged {
@@ -608,6 +634,10 @@ func (s *server) startTurn(params map[string]any) (string, error) {
 	}
 	if modelChanged {
 		s.toClaude(controlRequest("set_model", map[string]any{"model": model}))
+	}
+	if effortChanged {
+		// claude's own setting for the session's effort (as its /effort sets it).
+		s.toClaude(controlRequest("apply_flag_settings", map[string]any{"settings": map[string]any{"effortLevel": effort}}))
 	}
 	content := make([]any, 0, 2)
 	if len(notes) > 0 {

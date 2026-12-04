@@ -72,6 +72,10 @@ func fakeClaude() {
 	_, _ = record.WriteString("TOOLS " + mustJSON(list) + "\n")
 	for {
 		user := next()
+		if user["type"] == "control_request" {
+			_, _ = record.WriteString("CONTROL " + mustJSON(user["request"]) + "\n")
+			continue
+		}
 		if user["type"] != "user" {
 			continue
 		}
@@ -148,7 +152,7 @@ func TestClaudePlanTurnUsesTomakoToolsApprovalsAndFinalAnswer(t *testing.T) {
 	t.Setenv("FAKE_CLAUDE", record)
 	t.Setenv("CODEX_HOME", filepath.Join(dir, "home"))
 	t.Setenv("ANTHROPIC_API_KEY", "must-not-reach-claude")
-	opts, err := parseArgs([]string{"--claude", self, "-c", `model="opus"`,
+	opts, err := parseArgs([]string{"--claude", self, "-c", `model="opus"`, "-c", `model_reasoning_effort="high"`,
 		"-c", `mcp_servers.tomako_desktop_browser.command="/app/node"`,
 		"-c", `mcp_servers.tomako_desktop_browser.args=["browser-mcp.mjs"]`,
 		"-c", `model_provider="openai"`})
@@ -177,15 +181,19 @@ func TestClaudePlanTurnUsesTomakoToolsApprovalsAndFinalAnswer(t *testing.T) {
 		"dynamicTools": []any{map[string]any{"name": "tomako_web_search", "description": "search",
 			"inputSchema": map[string]any{"type": "object"}}}}})
 	started := b.until(func(m map[string]any) bool { return m["id"] == float64(1) }, nil)
-	thread := started[len(started)-1]["result"].(map[string]any)["thread"].(map[string]any)["id"].(string)
+	startedResult := started[len(started)-1]["result"].(map[string]any)
+	thread := startedResult["thread"].(map[string]any)["id"].(string)
 	if thread == "" {
 		t.Fatal("no thread id")
+	}
+	if startedResult["reasoningEffort"] != "high" {
+		t.Fatalf("thread effort = %v", startedResult["reasoningEffort"])
 	}
 	b.send(map[string]any{"jsonrpc": "2.0", "method": "thread/inject_items", "id": 2, "params": map[string]any{
 		"threadId": thread, "items": []any{map[string]any{"type": "message", "role": "developer",
 			"content": []any{map[string]any{"type": "input_text", "text": "changed rules"}}}}}})
 	b.send(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "turn/start", "params": map[string]any{
-		"threadId": thread, "input": []any{map[string]any{"type": "text", "text": "find files"}}}})
+		"threadId": thread, "effort": "max", "input": []any{map[string]any{"type": "text", "text": "find files"}}}})
 
 	var toolCall, approval map[string]any
 	seen := b.until(func(m map[string]any) bool { return m["method"] == "turn/completed" }, func(m map[string]any) any {
@@ -251,7 +259,7 @@ func TestClaudePlanTurnUsesTomakoToolsApprovalsAndFinalAnswer(t *testing.T) {
 	data, _ := os.ReadFile(record)
 	log := string(data)
 	for _, want := range []string{"--append-system-prompt-file", "--strict-mcp-config", "--session-id\x00" + thread,
-		"--model\x00opus", "--permission-mode\x00default", `"tomako_desktop_browser"`, `"browser-mcp.mjs"`,
+		"--model\x00opus", "--effort\x00high", `CONTROL {"settings":{"effortLevel":"max"},"subtype":"apply_flag_settings"}`, "--permission-mode\x00default", `"tomako_desktop_browser"`, `"browser-mcp.mjs"`,
 		"CLAUDE_CONFIG_DIR=" + filepath.Join(dir, "home"), `"name":"tomako_web_search"`,
 		`\u003ctomako-instructions\u003e\nchanged rules\n\u003c/tomako-instructions\u003e`, `"text":"find files"`,
 		`"isError":false`, `"text":"pong"`, `"behavior":"allow"`} {

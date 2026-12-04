@@ -32,6 +32,16 @@ func (r SessionRuntime) ExecutionModel() string {
 	return strings.TrimSpace(r.GatewayModel)
 }
 
+// ExecutionEffort is the reasoning effort the agent asks for: on a subscription
+// turn the one the person chose for that model (empty = the official program's
+// default, never the Tomako model's), otherwise the effort Portal froze.
+func (r SessionRuntime) ExecutionEffort() string {
+	if r.UsesSubscription() {
+		return strings.TrimSpace(r.SubscriptionReasoningEffort)
+	}
+	return strings.TrimSpace(r.ReasoningEffort)
+}
+
 // TurnFailureSubscriptionLimit is the failure code a subscription turn reports
 // when the vendor's own program says the plan's usage limit is reached. Portal
 // then continues the conversation on Tomako credits (bring-your-own-subscription.md

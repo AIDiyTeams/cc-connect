@@ -489,6 +489,8 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 			return nil, subErr
 		}
 		codexHome, model, baseURL, provName = subscription.home, subscription.model, "", ""
+		// The person's choice for that model, or the official program's default.
+		reasoningEffort = normalizeRuntimeReasoningEffort(runtime.ExecutionEffort())
 	}
 	// On a person's own computer every product of an account shares one Codex
 	// home, so earlier conversations and working memory are in one place.
