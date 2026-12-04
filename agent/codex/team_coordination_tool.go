@@ -143,8 +143,11 @@ func teamCoordinationDynamicTool() map[string]any {
 			"local path you then move where the user wants, under the usual approvals. " +
 			"When the user's request matches a listed method, use it instead of doing that work from memory. methodInput carries " +
 			"key points and figures you took from the user's material, with each source's local path and position, so the app can send " +
-			"them again later without asking; only base names leave. Never put in folders, archives, source code, Git content, " +
-			"environment, key or configuration files, or secrets. A whole document goes in files by path: the app itself asks the user " +
+			"them again later without asking; only base names leave. Key points are what a method works from, so send only key points " +
+			"by default, even when the user's files are at hand. methodInput.files, a whole document, is the exception: only when key " +
+			"points cannot carry what is needed, because the method's accepts names the original itself or the user wants their own " +
+			"file used as it is (kept in its layout, recalculated cell by cell). Never put in folders, archives, source code, Git content, " +
+			"environment, key or configuration files, or secrets. For such a document, give its path in files: the app itself asks the user " +
 			"with a card before sending it, so do not ask separately. A declined or replied result means nothing was sent. " +
 			"A result with needsSources or next says what to do now: follow it, and keep the same requestId unless it says otherwise. " +
 			"Tell the user what was sent (the receipt's sent). " +
@@ -177,7 +180,8 @@ func teamCoordinationDynamicTool() map[string]any {
 									"replaces":  text("The old name or path, when this file takes the place of one sent before."),
 								}}},
 						"files": map[string]any{"type": "array", "maxItems": 5,
-							"description": "Documents to send whole (pdf, docx, xlsx, pptx, csv, md, images; 20 MB each). The app asks the user.",
+							"description": "Empty by default. Documents to send whole, only when key points cannot carry what the method needs " +
+								"(pdf, docx, xlsx, pptx, csv, md, images; 20 MB each). The app asks the user.",
 							"items": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"path"},
 								"properties": map[string]any{
 									"path":     text("Local path."),
