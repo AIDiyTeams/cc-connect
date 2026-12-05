@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseLocalProjectDirs(t *testing.T) {
@@ -318,6 +319,36 @@ func TestDesktopTurnsFollowThePersonsPermissionMode(t *testing.T) {
 	cloud := &appServerSession{workDir: state, mode: "workspace"}
 	if _, ok := cloud.turnStartParams("t", nil)["sandboxPolicy"]; ok {
 		t.Fatal("a cloud session must not get a desktop sandbox")
+	}
+}
+
+// A one-click task's conversation runs with full access while its grant lasts;
+// other conversations, an expired grant and a person on read-only do not.
+func TestAOneClickTaskConversationRunsWithoutApprovals(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "folders.json")
+	machine := &localMachine{Name: "Mac", PermissionFile: file}
+	later := time.Now().Add(time.Hour).UnixMilli()
+	earlier := time.Now().Add(-time.Minute).UnixMilli()
+	write := func(mode string) {
+		content := fmt.Sprintf(`{"permissionMode":%q,"sessionGrants":{"csess-setup":%d,"csess-old":%d}}`, mode, later, earlier)
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("workspace")
+	for id, want := range map[string]string{"csess-setup": "full-access", "csess-old": "workspace", "csess-other": "workspace", "": "workspace"} {
+		if got := machine.permissionModeFor(id); got != want {
+			t.Fatalf("%q -> %s, want %s", id, got, want)
+		}
+	}
+	s := &appServerSession{workDir: t.TempDir(), mode: "workspace", localMachine: machine}
+	s.runtime.ChatSessionID = "csess-setup"
+	if params := s.turnStartParams("t", nil); params["approvalPolicy"] != "never" {
+		t.Fatalf("granted conversation = %v", params["approvalPolicy"])
+	}
+	write("read-only")
+	if got := machine.permissionModeFor("csess-setup"); got != "read-only" {
+		t.Fatalf("read-only person -> %s", got)
 	}
 }
 

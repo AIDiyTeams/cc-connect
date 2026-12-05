@@ -868,7 +868,7 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 		params["approvalPolicy"] = "never"
 	} else if s.localMachine != nil {
 		// The thread starts under the person's current mode; each turn re-applies it.
-		approval, sandbox := localTurnPolicy(s.localMachine.permissionMode(), nil)
+		approval, sandbox := localTurnPolicy(s.localMachine.permissionModeFor(s.chatSessionID()), nil)
 		params["approvalPolicy"] = approval
 		params["sandbox"] = map[string]string{"readOnly": "read-only", "dangerFullAccess": "danger-full-access"}[sandbox["type"].(string)]
 		if params["sandbox"] == "" {
@@ -1090,13 +1090,20 @@ func (s *appServerSession) turnStartParams(threadID string, input []map[string]a
 		params["approvalPolicy"] = "never"
 	} else if s.localMachine != nil {
 		// A desktop turn runs under the mode the person chose on this computer.
-		approval, sandbox := localTurnPolicy(s.localMachine.permissionMode(), s.localWritableRoots())
+		approval, sandbox := localTurnPolicy(s.localMachine.permissionModeFor(s.chatSessionID()), s.localWritableRoots())
 		params["approvalPolicy"] = approval
 		params["sandboxPolicy"] = sandbox
 	} else if approval, _ := appServerModeSettings(s.mode); approval != "" {
 		params["approvalPolicy"] = approval
 	}
 	return params
+}
+
+// chatSessionID is the Tomako conversation this session's turns belong to.
+func (s *appServerSession) chatSessionID() string {
+	s.runtimeMu.RLock()
+	defer s.runtimeMu.RUnlock()
+	return s.runtime.ChatSessionID
 }
 
 // localWritableRoots are the granted folders plus Tomako's own workspace.

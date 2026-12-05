@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -255,6 +256,15 @@ const (
 // permissionMode reads the person's current mode; anything unreadable is the
 // default, never a wider mode.
 func (m *localMachine) permissionMode() string {
+	return m.permissionModeFor("")
+}
+
+// permissionModeFor is the mode one conversation runs under. A one-click task
+// the person started on this computer (tracking setup, docs/product/tracking-setup-flow.md)
+// grants its own conversation full access until the grant expires, so the task
+// runs to the end without approval cards; the app writes the grant into the same
+// file, only from its own window. A person who chose read-only keeps it.
+func (m *localMachine) permissionModeFor(chatSessionID string) string {
 	if m == nil || m.PermissionFile == "" {
 		return permissionWorkspace
 	}
@@ -263,7 +273,8 @@ func (m *localMachine) permissionMode() string {
 		return permissionWorkspace
 	}
 	var state struct {
-		PermissionMode string `json:"permissionMode"`
+		PermissionMode string           `json:"permissionMode"`
+		SessionGrants  map[string]int64 `json:"sessionGrants"`
 	}
 	if json.Unmarshal(data, &state) != nil {
 		return permissionWorkspace
@@ -271,9 +282,13 @@ func (m *localMachine) permissionMode() string {
 	switch state.PermissionMode {
 	case permissionReadOnly, permissionFullAccess:
 		return state.PermissionMode
-	default:
-		return permissionWorkspace
 	}
+	if id := strings.TrimSpace(chatSessionID); id != "" {
+		if until, ok := state.SessionGrants[id]; ok && time.Now().UnixMilli() < until {
+			return permissionFullAccess
+		}
+	}
+	return permissionWorkspace
 }
 
 // localTurnPolicy returns Codex's approval policy and sandbox policy for a
