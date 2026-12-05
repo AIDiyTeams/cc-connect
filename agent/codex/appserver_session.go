@@ -270,6 +270,8 @@ type appServerSession struct {
 	localProjectDirs []string
 	// The user's computer when running in the desktop app; nil on cloud hosts.
 	localMachine *localMachine
+	// surfaceSteps caches browser/app step cards between a tool's start and return.
+	surfaceSteps surfaceStepTracker
 	// Catalog and filesystem exclusions are immutable for a launched process.
 	workbenchSkillScope *bool
 
@@ -1816,7 +1818,7 @@ func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRa
 		return
 	}
 	if params.Tool == browserToolName {
-		s.handleBrowserToolCall(rawID, params.Arguments)
+		s.handleBrowserToolCall(rawID, params.CallID, params.Arguments)
 		return
 	}
 	if params.Tool == teamCoordinationToolName {
@@ -3044,6 +3046,7 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			s.lastFinalItem = ""
 			s.reasoningSlice = nil
 			s.stateMu.Unlock()
+			s.surfaceSteps.resetTurn()
 			s.storeContextUsage(nil)
 		}
 
@@ -3092,6 +3095,9 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			if notif.ThreadID != "" && notif.ThreadID != s.CurrentSessionID() {
 				return
 			}
+			// The last Chrome page's screenshot belongs to this turn: taken (bounded)
+			// before its completion is reported, skipped when the person stopped it.
+			s.endChromeRunForTurn(notif.Turn.Status != "interrupted")
 			var turnErr error
 			switch {
 			case notif.Turn.Error != nil && strings.TrimSpace(notif.Turn.Error.Message) != "":
@@ -3219,6 +3225,7 @@ func (s *appServerSession) handleItemStarted(item map[string]any) {
 
 	s.flushPendingAsThinking()
 	s.tagRecentCommentaryAsStep()
+	surfaceActivity := s.surfaceStepStarted(itemType, itemID, item)
 
 	switch itemType {
 	case "contextCompaction":
@@ -3234,7 +3241,8 @@ func (s *appServerSession) handleItemStarted(item map[string]any) {
 		server, _ := item["server"].(string)
 		tool, _ := item["tool"].(string)
 		name := strings.Trim(strings.Join([]string{server, tool}, ":"), ":")
-		s.emit(core.Event{Type: core.EventToolUse, TraceID: itemID, ToolName: "MCP", ToolInput: name + "\n" + appServerJSON(item["arguments"])})
+		s.emit(core.Event{Type: core.EventToolUse, TraceID: itemID, ToolName: "MCP", ToolInput: name + "\n" + appServerJSON(item["arguments"]),
+			PublicActivity: surfaceActivity})
 
 	case "webSearch":
 		s.noteBrandWebSearchStarted(itemID)
@@ -3249,6 +3257,8 @@ func (s *appServerSession) handleItemStarted(item map[string]any) {
 			event.PublicActivity = webReadPublicActivity(item["arguments"], "running")
 		case webSearchToolName:
 			event.PublicActivity = webSearchPublicActivity(item["arguments"], "running")
+		case browserToolName:
+			event.PublicActivity = surfaceActivity
 		}
 		s.emit(event)
 
@@ -3399,6 +3409,8 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 			ToolResult:  truncate(strings.TrimSpace(result), 500),
 			ToolStatus:  strings.TrimSpace(status),
 			ToolSuccess: &success,
+			// Read from the typed result._meta, never from the truncated text.
+			PublicActivity: s.surfaceStepCompleted(itemType, itemID, item),
 		})
 
 	case "webSearch":
@@ -3440,6 +3452,8 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 			event.PublicActivity = webReadPublicActivity(item["arguments"], "returned")
 		case webSearchToolName:
 			event.PublicActivity = webSearchPublicActivity(item["arguments"], "returned")
+		case browserToolName:
+			event.PublicActivity = s.surfaceStepCompleted(itemType, itemID, item)
 		}
 		s.emit(event)
 	}

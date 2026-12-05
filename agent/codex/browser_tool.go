@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,7 +42,7 @@ var browserToolFields = map[string]bool{
 	"action": true, "path": true, "tab": true, "url": true, "ref": true, "text": true, "option": true, "checked": true,
 	"key": true, "direction": true, "time": true, "x": true, "y": true, "toX": true, "toY": true, "screenshotId": true,
 	"human": true, "currentPage": true, "find": true, "newTab": true, "closeTab": true, "taskName": true, "includeOffscreenFrames": true,
-	"requestId": true, "releaseGroup": true,
+	"requestId": true, "releaseGroup": true, "title": true,
 }
 
 func browserDynamicTool() map[string]any {
@@ -80,6 +81,7 @@ func browserDynamicTool() map[string]any {
 				"taskName":               str("Required for every open, including claiming or resuming a tab: a short task name without emoji or private data."),
 				"requestId":              str("Optional stable ID for a write. Normally omitted and allocated by the tool. If a request got no reply, first status/read; retry the identical operation with the returned requestId. A definite failure is not retried with that ID. Changed arguments are rejected."),
 				"includeOffscreenFrames": map[string]any{"type": "boolean", "description": "read: also read frames outside the viewport."},
+				"title":                  str(browserTitleDescription),
 			}},
 	}
 }
@@ -123,7 +125,8 @@ func browserToolInput(arguments map[string]any) ([]byte, error) {
 		if !browserToolFields[key] {
 			return nil, fmt.Errorf("unknown field %q", key)
 		}
-		if value == nil {
+		// The step title is for the conversation's step card; the helper never needs it.
+		if value == nil || key == "title" {
 			continue
 		}
 		if key == "currentPage" || key == "human" || key == "releaseGroup" {
@@ -153,6 +156,10 @@ type browserToolCall struct {
 }
 
 func (s *appServerSession) prepareBrowserTool(arguments map[string]any) (*browserToolCall, error) {
+	return s.prepareBrowserToolCall(s.ctx, browserToolTimeout, arguments)
+}
+
+func (s *appServerSession) prepareBrowserToolCall(parent context.Context, timeout time.Duration, arguments map[string]any) (*browserToolCall, error) {
 	unavailable := errors.New("the browser tool is not available for this turn; say so instead of retrying")
 	if !s.browserToolAvailable() {
 		return nil, unavailable
@@ -169,11 +176,11 @@ func (s *appServerSession) prepareBrowserTool(arguments map[string]any) (*browse
 	if err != nil || path == "" {
 		return nil, errors.New("the browser authority for this turn is unavailable")
 	}
-	ctx := s.ctx
+	ctx := parent
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, browserToolTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	cmd := exec.CommandContext(ctx, toolNode(), script)
 	// The helper's own trusted directory, never a workspace the Agent can write.
 	cmd.Dir = filepath.Dir(script)
@@ -194,6 +201,11 @@ type browserToolResult struct {
 	Text      string
 	ImagePath string
 	ImageMime string
+	// Shot is a cloud screenshot id Portal kept for the step card; Provider and
+	// URL, when the helper reports them, name the browser and page of the step.
+	Shot     string
+	Provider string
+	URL      string
 }
 
 // run returns the helper's text (and a screenshot to attach), or its error in words the Agent can act on.
@@ -219,6 +231,9 @@ func (c *browserToolCall) run() (browserToolResult, error) {
 			Path string `json:"path"`
 			Mime string `json:"mime"`
 		} `json:"image"`
+		Shot     string `json:"shot"`
+		Provider string `json:"provider"`
+		URL      string `json:"url"`
 	}
 	line := lastJSONLine(stdout.Bytes())
 	if line == nil || json.Unmarshal(line, &answer) != nil {
@@ -230,7 +245,10 @@ func (c *browserToolCall) run() (browserToolResult, error) {
 	if !answer.OK {
 		return browserToolResult{}, errors.New(c.redact(limitRunes(strings.TrimSpace(answer.Error), 1200)))
 	}
-	result := browserToolResult{Text: c.redact(answer.Text)}
+	result := browserToolResult{Text: c.redact(answer.Text), Provider: answer.Provider, URL: answer.URL}
+	if stepShotIDPattern.MatchString(answer.Shot) {
+		result.Shot = answer.Shot
+	}
 	if answer.Image != nil && answer.Image.Path != "" {
 		result.ImagePath, result.ImageMime = answer.Image.Path, answer.Image.Mime
 	}
@@ -261,19 +279,47 @@ func browserToolContent(result browserToolResult) []map[string]any {
 	return append(items, map[string]any{"type": "inputImage", "imageUrl": "data:" + result.ImageMime + ";base64," + base64.StdEncoding.EncodeToString(data)})
 }
 
-func (s *appServerSession) handleBrowserToolCall(rawID json.RawMessage, arguments map[string]any) {
+func (s *appServerSession) handleBrowserToolCall(rawID json.RawMessage, callID string, arguments map[string]any) {
 	call, err := s.prepareBrowserTool(arguments)
 	if err != nil {
 		s.writeDynamicToolResponse(rawID, false, err.Error())
 		return
 	}
 	go func() {
+		s.waitForChromeCapture()
 		result, err := call.run()
 		if err != nil {
 			s.writeDynamicToolResponse(rawID, false, err.Error())
 			return
 		}
+		// Recorded before the response, so the item's completion finds it.
+		s.surfaceSteps.storeResult(callID, s.browserStepResult(arguments, result))
 		_ = s.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID,
 			"result": map[string]any{"success": true, "contentItems": browserToolContent(result)}})
 	}()
+}
+
+// browserStepResult keeps what the step card needs from a finished call: the path
+// that served it, a screenshot reference and the page URL. A screenshot the model
+// took of the person's Chrome is also kept in the local store (local Agent only).
+func (s *appServerSession) browserStepResult(arguments map[string]any, result browserToolResult) browserStepResult {
+	action, _ := arguments["action"].(string)
+	out := browserStepResult{path: providerBrowserPath(result.Provider, action, result.Text), url: stepURL(result.URL)}
+	path := out.path
+	if path == "" {
+		path = s.surfaceSteps.pathFor(arguments)
+	}
+	switch {
+	case path != browserPathChrome && result.Shot != "":
+		out.shot = "cloud:" + result.Shot
+	case path == browserPathChrome && action == "screenshot" && result.ImagePath != "":
+		if dir := s.stepShotsDir(); dir != "" {
+			if id, err := saveStepShot(dir, result.ImagePath); err == nil {
+				out.shot = "local:" + id
+			} else {
+				slog.Warn("codex appserver: chrome screenshot not kept for the step card", "error", err)
+			}
+		}
+	}
+	return out
 }
