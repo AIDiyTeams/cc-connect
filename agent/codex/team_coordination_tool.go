@@ -71,7 +71,7 @@ var teamCoordinationOperationFields = map[string]map[string]bool{
 	"outcome": {"planId": true, "outcomeId": true},
 	"review":  {"planId": true, "verdict": true, "delivered": true, "note": true},
 	"report":  {"sourceMessageId": true, "asks": true, "closing": true},
-	"task":    {"title": true, "taskState": true, "ask": true},
+	"task":    {"title": true, "taskState": true, "ask": true, "taskGoal": true, "taskNow": true},
 	"method": {"methodAction": true, "methodId": true, "runId": true, "requestId": true, "methodInput": true,
 		"deliverableIndex": true},
 }
@@ -81,7 +81,7 @@ var teamCoordinationSchemaFields = map[string]bool{
 	"sourceMessageId": true, "contextMessageIds": true, "note": true, "outcomeId": true,
 	"deliverables": true, "verdict": true, "delivered": true, "asks": true, "closing": true,
 	"methodAction": true, "methodId": true, "runId": true, "requestId": true, "methodInput": true,
-	"deliverableIndex": true, "taskState": true, "ask": true,
+	"deliverableIndex": true, "taskState": true, "ask": true, "taskGoal": true, "taskNow": true,
 }
 
 // Portal's bounds for what the team card shows; the same numbers as CmoHandoff,
@@ -139,8 +139,11 @@ func teamCoordinationDynamicTool() map[string]any {
 			"Record it (title, taskState=working) when the user asks for work that takes a while and produces something (research, " +
 			"lists, drafts, changes), not for questions, chat or quick answers. Do not ask whether to record it: carry on with the work " +
 			"and say in one short sentence that you recorded it as a task. The title names the action and the business result, in the " +
-			"user's language. Your plan's steps are the task's progress, so keep them current. Update taskState=needs_you with ask when " +
-			"only the user can move it on, and taskState=done once it is delivered. One task per conversation; later calls update it. " +
+			"user's language; taskGoal says what it is for and taskNow where it stands. Work started from a growth opportunity is a task too. " +
+			"Your plan's steps are the task's progress, so keep them current and complete a step only when its result is really done. " +
+			"Report again with a new taskNow whenever an output is made or changed, the user settles something, it waits on the user " +
+			"(taskState=needs_you with ask) or it is delivered (taskState=done; keep needs_you if the user must still act). " +
+			"One task per conversation; later calls update it. " +
 			"If the receipt says the user does not want it tracked, do not record it again. " +
 			"operation=method calls a Tomako cloud method listed in context.methods (methodAction=catalog lists them): " +
 			"methodAction=run with methodId, a requestId you keep for retries and methodInput; the method runs in the cloud and its " +
@@ -206,6 +209,8 @@ func teamCoordinationDynamicTool() map[string]any {
 				"title":           text("handoff: short task title. task: action and business result, up to 120 characters; required the first time."),
 				"taskState":       map[string]any{"type": "string", "enum": []string{"working", "needs_you", "done"}, "description": "task: where the work stands; working when omitted."},
 				"ask":             text("task with taskState=needs_you: the one thing only the user can do or decide, up to 300 characters."),
+				"taskGoal":        text("task: what the work is for, the result the user wants, one sentence up to 200 characters; kept when omitted."),
+				"taskNow":         text("task: where the work stands, one sentence up to 300 characters; on done, what was delivered and anything left for the user; kept when omitted."),
 				"brief":           text("Complete task brief in the conversation language"),
 				"sourceMessageId": text("handoff and message: the user source message id. report: the user request the work serves."),
 				"note": text("message: your own words to the employee about this work, up to 4000 characters. " +
@@ -522,6 +527,16 @@ func teamCoordinationTask(arguments map[string]any) ([]byte, error) {
 			return nil, err
 		}
 		body["ask"] = strings.TrimSpace(ask)
+	}
+	for field, limit := range map[string]int{"taskGoal": 200, "taskNow": 300} {
+		if emptyToolArgument(arguments[field]) {
+			continue
+		}
+		value, err := teamCoordinationText(arguments[field], field, limit)
+		if err != nil {
+			return nil, err
+		}
+		body[strings.ToLower(strings.TrimPrefix(field, "task"))] = strings.TrimSpace(value)
 	}
 	return json.Marshal(body)
 }
