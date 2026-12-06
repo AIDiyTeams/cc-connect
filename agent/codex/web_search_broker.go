@@ -88,7 +88,7 @@ func (b *capabilityBroker) serveWebSearch(w http.ResponseWriter, r *http.Request
 	}
 	if len(chain) == 0 {
 		brokerWebSearchError(w, http.StatusServiceUnavailable, "WEB_SEARCH_UNAVAILABLE",
-			"平台网页搜索当前不可用，这批查询没有执行。请如实告诉用户研究缺少联网搜索结果。", nil)
+			"Platform web search is unavailable right now; this batch of queries was not run. Tell the user plainly, in the user's language, that the research lacks web search results.", nil)
 		return
 	}
 	// Validate the whole batch before any billed call, so a query the providers
@@ -105,7 +105,7 @@ func (b *capabilityBroker) serveWebSearch(w http.ResponseWriter, r *http.Request
 	}
 	if len(tooLong) > 0 {
 		brokerWebSearchError(w, http.StatusBadRequest, "QUERY_TOO_LONG",
-			"有查询超过平台搜索的长度上限，这批查询没有执行；请把它们改写成更短、更聚焦的查询后重试。",
+			"Some queries exceed the platform search length limit; this batch was not run. Rewrite them as shorter, more focused queries and retry.",
 			map[string]any{"maxChars": maxChars, "queryIndexes": tooLong})
 		return
 	}

@@ -152,19 +152,20 @@ func brokerReject(w http.ResponseWriter, status int) {
 }
 
 // The Agent picks its next step from this text alone. Each status says what kind of failure it was, so a restart is
-// waited out and a missing permission is reported, without any Portal internals crossing the boundary.
+// waited out and a missing permission is reported, without any Portal internals crossing the boundary. The text is
+// written in English and asks for the user's language: an instruction in one language pulls the reply toward it.
 func brokerRejectMessage(status int) string {
 	switch {
 	case status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout:
-		return "Tomako 服务暂时不可用（HTTP " + strconv.Itoa(status) + "，可能正在发布重启，通常几分钟内恢复）。这次请求没有得到结果：读操作稍后重试即可；写操作稍后先查询状态，再决定是否用原 requestId 重试。"
+		return "Tomako is temporarily unavailable (HTTP " + strconv.Itoa(status) + "; probably restarting for a release, usually back within a few minutes). This request got no result: retry a read later; for a write, check its status later before deciding whether to retry with the same requestId."
 	case status >= 500:
-		return "Tomako 服务内部出错（HTTP " + strconv.Itoa(status) + "），没有返回原因。这不是页面或参数的问题，原样重试大概率仍会失败；请如实告诉用户这一步没有完成。"
+		return "Tomako had an internal error (HTTP " + strconv.Itoa(status) + ") and gave no reason. It is not a page or argument problem, and retrying unchanged will most likely fail again; tell the user plainly, in the user's language, that this step did not complete."
 	case status == http.StatusForbidden:
-		return "当前任务没有调用这项能力的权限（HTTP 403）。这是平台的授权配置，重试或请用户在页面上操作都不能解决；请如实告诉用户。"
+		return "This task is not permitted to use this capability (HTTP 403). It is the platform's authorization setup; neither retrying nor asking the user to act on a page will fix it. Tell the user plainly, in the user's language."
 	case status == http.StatusNotFound:
-		return "这项能力的入口不存在（HTTP 404），请求没有发出。"
+		return "This capability's endpoint does not exist (HTTP 404); the request was not sent."
 	default:
-		return "请求没有被接受（HTTP " + strconv.Itoa(status) + "），没有执行任何操作。"
+		return "The request was not accepted (HTTP " + strconv.Itoa(status) + "); nothing was done."
 	}
 }
 

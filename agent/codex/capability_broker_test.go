@@ -699,7 +699,7 @@ func TestCapabilityBrokerRealFileHelperMultipartReceipt(t *testing.T) {
 // 10-18/19 on Test the Agent read every rejection as the same "unavailable" and guessed: a restart as expired
 // authorization, a missing permission as a control hand-back. Each kind now says what happened and what helps.
 func TestBrokerRejectionSaysWhatKindOfFailureItWas(t *testing.T) {
-	cases := map[int]string{502: "发布重启", 503: "发布重启", 504: "发布重启", 500: "内部出错", 403: "没有调用这项能力的权限", 400: "没有执行任何操作"}
+	cases := map[int]string{502: "restarting for a release", 503: "restarting for a release", 504: "restarting for a release", 500: "internal error", 403: "not permitted to use this capability", 400: "nothing was done"}
 	for status, want := range cases {
 		w := httptest.NewRecorder()
 		brokerReject(w, status)
