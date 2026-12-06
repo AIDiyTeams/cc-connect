@@ -333,3 +333,22 @@ func TestModelChromeScreenshotIsKeptLocally(t *testing.T) {
 		t.Fatalf("a cloud Agent keeps nothing: %+v", got)
 	}
 }
+
+func TestFirstBrowserStepWaitsToNameItsBrowser(t *testing.T) {
+	s := surfaceTestSession(t)
+	args := map[string]any{"action": "open", "url": "https://example.com", "title": "正在打开示例网站"}
+	s.handleItemStarted(map[string]any{"type": "dynamicToolCall", "id": "c1", "tool": browserToolName, "arguments": args})
+	if _, running := nextActivity(t, s); running != nil {
+		t.Fatalf("a guessed browser was named: %+v", running)
+	}
+	s.surfaceSteps.storeResult("c1", s.browserStepResult(args, browserToolResult{Text: "用户本机 Chrome；新开了一个标签页", Provider: "local-chrome", URL: "https://example.com/"}))
+	s.handleItemCompleted(map[string]any{"type": "dynamicToolCall", "id": "c1", "tool": browserToolName, "status": "completed", "arguments": args, "contentItems": []any{}})
+	if _, returned := nextActivity(t, s); returned == nil || returned.Surface != "chrome" || returned.Title != "正在打开示例网站" || returned.URL != "https://example.com/" {
+		t.Fatalf("returned=%+v", returned)
+	}
+	// Once known, the next step is shown while it runs.
+	s.handleItemStarted(map[string]any{"type": "dynamicToolCall", "id": "c2", "tool": browserToolName, "arguments": map[string]any{"action": "click", "ref": "0"}})
+	if _, running := nextActivity(t, s); running == nil || running.Surface != "chrome" || running.Status != "running" {
+		t.Fatalf("running=%+v", running)
+	}
+}

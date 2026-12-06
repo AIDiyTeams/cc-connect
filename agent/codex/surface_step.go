@@ -338,6 +338,18 @@ func (t *surfaceStepTracker) pathForLocked(args map[string]any) string {
 	return browserPathCloud
 }
 
+// pathDecidedLocked tells whether pathForLocked knows the browser rather than falling back to the cloud.
+func (t *surfaceStepTracker) pathDecidedLocked(args map[string]any) bool {
+	if t.browserPath != "" || args["action"] == "tabs" {
+		return true
+	}
+	if path, _ := args["path"].(string); (path == browserPathChrome || path == browserPathCloud) && args["action"] == "open" {
+		return true
+	}
+	tab, _ := args["tab"].(string)
+	return args["action"] == "open" && strings.TrimSpace(tab) != ""
+}
+
 func (t *surfaceStepTracker) pathFor(args map[string]any) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -384,7 +396,7 @@ func (s *appServerSession) surfaceStepStarted(itemType, itemID string, item map[
 	t := &s.surfaceSteps
 	t.mu.Lock()
 	var step *surfaceStep
-	neutral := false
+	neutral, silent := false, false
 	switch itemType {
 	case "mcpToolCall":
 		server, _ := item["server"].(string)
@@ -398,6 +410,9 @@ func (s *appServerSession) surfaceStepStarted(itemType, itemID string, item map[
 		if tool == browserToolName {
 			step = s.browserSurfaceStepLocked(args)
 			neutral = step == nil
+			// Before the conversation's first step has said which browser served it, the browser is unknown:
+			// the card appears when that step returns rather than naming a guess while it runs.
+			silent = step != nil && !t.pathDecidedLocked(args)
 		}
 	}
 	chrome := step != nil && step.Surface == "chrome"
@@ -418,7 +433,7 @@ func (s *appServerSession) surfaceStepStarted(itemType, itemID string, item map[
 	if ended != "" {
 		s.beginChromeRunCapture(ended)
 	}
-	if step == nil {
+	if step == nil || silent {
 		return nil
 	}
 	return step.activity("running")
