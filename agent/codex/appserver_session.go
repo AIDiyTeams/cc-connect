@@ -927,7 +927,7 @@ func (s *appServerSession) applyThreadRuntimeState(workDir, model string, effort
 		s.model = m
 	}
 	if forced := s.runtime.ExecutionEffort(); forced != "" {
-		s.effort = normalizeRuntimeReasoningEffort(forced)
+		s.effort = normalizeRuntimeReasoningEffort(competitorDiscoveryEffort(s.runtime.Scene, forced))
 	} else if s.subscription {
 		// The official program reports its own default; keep it as it is.
 		s.effort = stringValue(effort)
@@ -1177,7 +1177,7 @@ func (s *appServerSession) SetSessionRuntime(runtime core.SessionRuntime) error 
 		s.model = model
 	}
 	if effort := runtime.ExecutionEffort(); effort != "" {
-		s.effort = normalizeRuntimeReasoningEffort(effort)
+		s.effort = normalizeRuntimeReasoningEffort(competitorDiscoveryEffort(runtime.Scene, effort))
 	} else if s.subscription {
 		// No choice on this subscription turn: the official program's default.
 		s.effort = ""
