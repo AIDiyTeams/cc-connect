@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -2465,10 +2466,13 @@ func validateBrandAnalysisStage(arguments map[string]any) (string, map[string]an
 	return stage, clean, nil
 }
 
+// normalizeCoreBrandAnalysis checks the core profile's shape and allowed values only. Lengths and item counts of
+// the model's own text are the backend's to judge: it rejects what is over a limit so the model rewrites it, which
+// it cannot do for text already cut here.
 func normalizeCoreBrandAnalysis(result map[string]any) (map[string]any, error) {
 	clean := make(map[string]any, 11)
 	for _, key := range []string{"productName", "brandName", "oneLiner", "description", "audience", "positioning", "businessModel", "pricing"} {
-		if value := boundedText(result[key], 1200); value != "" {
+		if value := strings.TrimSpace(stringFromAny(result[key])); value != "" {
 			clean[key] = value
 		}
 	}
@@ -2494,15 +2498,15 @@ func normalizeCoreBrandAnalysis(result map[string]any) (map[string]any, error) {
 		return nil, fmt.Errorf("core.platforms is required")
 	}
 	clean["platforms"] = stringsToAny(platforms)
-	features := normalizedStringList(result["keyFeatures"], 8, 240)
+	features := distinctTexts(result["keyFeatures"])
 	if len(features) < 3 {
 		return nil, fmt.Errorf("core.keyFeatures requires at least 3 items")
 	}
 	clean["keyFeatures"] = stringsToAny(features)
-	if categories := normalizedStringList(result["categories"], 4, 80); len(categories) > 0 {
+	if categories := distinctTexts(result["categories"]); len(categories) > 0 {
 		clean["categories"] = stringsToAny(categories)
 	}
-	if markets := normalizedStringList(result["targetMarkets"], 8, 80); len(markets) > 0 {
+	if markets := distinctTexts(result["targetMarkets"]); len(markets) > 0 {
 		clean["targetMarkets"] = stringsToAny(markets)
 	}
 	segments := normalizeAudienceSegments(result["audienceSegments"])
@@ -2527,7 +2531,7 @@ func normalizeAudienceSegments(raw any) []any {
 		if !ok {
 			continue
 		}
-		name := boundedText(segment["name"], 100)
+		name := strings.TrimSpace(stringFromAny(segment["name"]))
 		if name == "" {
 			continue
 		}
@@ -2538,12 +2542,12 @@ func normalizeAudienceSegments(raw any) []any {
 		seen[key] = struct{}{}
 		facts := map[string]any{"name": name}
 		for _, field := range []string{"description", "role", "task", "value", "trigger", "alternative", "concern"} {
-			if value := boundedText(segment[field], 2000); value != "" {
+			if value := strings.TrimSpace(stringFromAny(segment[field])); value != "" {
 				facts[field] = value
 			}
 		}
 		for _, field := range []string{"painPoints", "channels", "signals", "evidence"} {
-			if values := normalizedStringList(segment[field], 50, 2000); len(values) > 0 {
+			if values := distinctTexts(segment[field]); len(values) > 0 {
 				facts[field] = stringsToAny(values)
 			}
 		}
@@ -2551,7 +2555,7 @@ func normalizeAudienceSegments(raw any) []any {
 			bounded := map[string]any{}
 			for channel, raw := range details {
 				if len(channel) <= 200 {
-					if value := boundedText(raw, 2000); value != "" {
+					if value := strings.TrimSpace(stringFromAny(raw)); value != "" {
 						bounded[channel] = value
 					}
 				}
@@ -2682,12 +2686,23 @@ func nonEmptyAnySlice(value any) bool {
 	items, ok := value.([]any)
 	return ok && len(items) > 0
 }
+
+// boundedText caps evidence and other relayed text at max bytes without splitting a multi-byte character.
 func boundedText(value any, max int) string {
 	text := strings.TrimSpace(stringFromAny(value))
-	if len(text) > max {
-		return text[:max]
+	if len(text) <= max {
+		return text
 	}
-	return text
+	cut := max
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut]
+}
+
+// distinctTexts keeps a list's non-empty items once each (case-insensitively), uncut and in order.
+func distinctTexts(raw any) []string {
+	return normalizedStringList(raw, math.MaxInt, math.MaxInt)
 }
 
 func normalizedStringList(raw any, limit, maxLength int) []string {
