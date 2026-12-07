@@ -175,6 +175,14 @@ func TestConversationRunsInItsGrantedFolder(t *testing.T) {
 		!strings.Contains(text, filepath.Join(state, "outputs")) {
 		t.Fatalf("instructions do not name the working folder: %s", text)
 	}
+	// Regression: the started thread reports the folder as its cwd; that must
+	// not replace Tomako's workspace, or later turns drop the working folder
+	// (and a subscription thread got the whole policy injected a second time).
+	first := fmt.Sprint(s.turnDeveloperInstructions())
+	s.applyThreadRuntimeState(nested, "", nil)
+	if s.workDir != state || fmt.Sprint(s.turnDeveloperInstructions()) != first {
+		t.Fatalf("thread start changed the instructions; workDir = %s", s.workDir)
+	}
 	s.runtime.WorkingDir = other
 	if _, err := s.turnWorkingDir(); err == nil || s.turnCwd() != state {
 		t.Fatal("an ungranted folder must be refused")
