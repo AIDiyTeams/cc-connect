@@ -93,6 +93,16 @@ func TestDesktopAgentKnowsItsComputer(t *testing.T) {
 	}
 }
 
+func TestPointedFilesOutsideGrantedFoldersAreRead(t *testing.T) {
+	machine := parseLocalMachine(map[string]any{"local_machine_name": "Mac"})
+	for name, dirs := range map[string][]string{"no folder": nil, "granted folders": {t.TempDir()}} {
+		got := localMachineInstructions(machine, dirs, "", "", "")
+		if !strings.Contains(got, "read it directly under the current permission mode") || !strings.Contains(got, "do not ask them to upload") {
+			t.Fatalf("%s: a file the user points to outside the granted folders reads as off limits:\n%s", name, got)
+		}
+	}
+}
+
 func TestWorkspaceModeAsksBeforeLeavingTheSandbox(t *testing.T) {
 	if normalizeMode("workspace") != "workspace" {
 		t.Fatal("workspace mode not recognised")

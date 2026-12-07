@@ -23,6 +23,12 @@ import (
 // from a workspace's own trust section so a sync never duplicates them).
 const desktopMCPServerPrefix = "tomako_desktop_"
 
+// pointedFilesNote keeps the granted folders from reading as the only files an Agent may open: they are where it
+// works and writes, while a file the person points to anywhere on their computer is read the way Codex reads it.
+const pointedFilesNote = "A file or folder the user points you to elsewhere on this computer (a path in their message, an export in Downloads) " +
+	"is theirs to share: read it directly under the current permission mode, as Codex does, and do not ask them to upload or attach it again. " +
+	"The granted folders are where you work and write; changing files outside them follows the permission mode.\n\n"
+
 // parseLocalProjectDirs accepts the TOML list from
 // [projects.agent.options] local_project_dirs and keeps only existing absolute
 // directories, resolved to their real path so sandbox rules match.
@@ -387,10 +393,11 @@ func localMachineInstructions(machine *localMachine, dirs []string, workingDir, 
 
 	b.WriteString("## Project folders\n\n")
 	if len(dirs) == 0 {
-		b.WriteString("The user has not granted any project folder yet. When a request needs their code or files, ")
+		b.WriteString("The user has not granted any project folder yet. When a request needs changes in their project, ")
 		b.WriteString("ask them to start a conversation in that folder with the folder button below the message box, ")
 		b.WriteString("or to grant it from the menu bar: 本机 → 添加项目文件夹…, then continue once they have. ")
-		b.WriteString("Do not go looking through the rest of their disk instead.\n\n")
+		b.WriteString("Do not go looking through the rest of their disk for a project they have not pointed you to.\n\n")
+		b.WriteString(pointedFilesNote)
 	} else {
 		b.WriteString("The user granted you these project folders:\n\n")
 		for _, dir := range dirs {
@@ -402,6 +409,7 @@ func localMachineInstructions(machine *localMachine, dirs []string, workingDir, 
 		b.WriteString("Use the project's own tooling and conventions. Commands that need the network or reach outside these folders (installing packages, git push, deploying) ask the user for approval; ")
 		b.WriteString("explain in one sentence what the command will do before asking. Never delete the user's files or rewrite git history unless the user asked for exactly that. ")
 		b.WriteString("Keep Tomako's own files (outputs, notes) out of the user's folders.\n\n")
+		b.WriteString(pointedFilesNote)
 		b.WriteString("A process put in the background of a command (`&`, `nohup`) is stopped when that command returns. To leave a dev server or watcher running, start it as its own command: the command tool returns after its yield time and the process keeps running. Confirm in a later command that it is still up before saying it is started.\n\n")
 	}
 
