@@ -2504,6 +2504,13 @@ func validateBrandAnalysisStage(arguments map[string]any) (string, map[string]an
 	return stage, clean, nil
 }
 
+var (
+	coreProductTypes = []string{"SaaS", "Software", "Hardware", "Service", "E-commerce", "Marketplace",
+		"Media / Content", "Game", "API / Developer Tool", "Agency", "Other"}
+	corePlatforms = []string{"Web", "iOS", "Android", "WeChat Mini Program", "Desktop", "API",
+		"Browser Extension", "Physical / Offline", "Other"}
+)
+
 // normalizeCoreBrandAnalysis checks the core profile's shape and allowed values only. Lengths and item counts of
 // the model's own text are the backend's to judge: it rejects what is over a limit so the model rewrites it, which
 // it cannot do for text already cut here.
@@ -2514,31 +2521,28 @@ func normalizeCoreBrandAnalysis(result map[string]any) (map[string]any, error) {
 			clean[key] = value
 		}
 	}
+	// A rejected value is named with the allowed ones, so the model can correct it in one retry instead of guessing.
 	productType := boundedText(result["productType"], 48)
-	if _, ok := stringSet(
-		"SaaS", "Software", "Hardware", "Service", "E-commerce", "Marketplace",
-		"Media / Content", "Game", "API / Developer Tool", "Agency", "Other",
-	)[productType]; !ok {
-		return nil, fmt.Errorf("core.productType is invalid")
+	if _, ok := stringSet(coreProductTypes...)[productType]; !ok {
+		return nil, fmt.Errorf("core.productType %q is not allowed; use exactly one of: %s", productType, strings.Join(coreProductTypes, ", "))
 	}
 	clean["productType"] = productType
 	platforms := normalizedStringList(result["platforms"], 9, 48)
-	allowedPlatforms := stringSet(
-		"Web", "iOS", "Android", "WeChat Mini Program", "Desktop", "API",
-		"Browser Extension", "Physical / Offline", "Other",
-	)
+	allowedPlatforms := stringSet(corePlatforms...)
 	for _, platform := range platforms {
 		if _, ok := allowedPlatforms[platform]; !ok {
-			return nil, fmt.Errorf("core.platforms contains an invalid value")
+			return nil, fmt.Errorf("core.platforms value %q is not allowed; use only: %s", platform, strings.Join(corePlatforms, ", "))
 		}
 	}
 	if len(platforms) == 0 {
-		return nil, fmt.Errorf("core.platforms is required")
+		return nil, fmt.Errorf("core.platforms is required; use one or more of: %s", strings.Join(corePlatforms, ", "))
 	}
 	clean["platforms"] = stringsToAny(platforms)
+	// The prompt asks for every evidenced feature with no target count and the backend keeps a profile with one;
+	// demanding three here failed small sites whose evidence honestly shows fewer.
 	features := distinctTexts(result["keyFeatures"])
-	if len(features) < 3 {
-		return nil, fmt.Errorf("core.keyFeatures requires at least 3 items")
+	if len(features) == 0 {
+		return nil, fmt.Errorf("core.keyFeatures requires at least 1 evidenced feature")
 	}
 	clean["keyFeatures"] = stringsToAny(features)
 	if categories := distinctTexts(result["categories"]); len(categories) > 0 {
