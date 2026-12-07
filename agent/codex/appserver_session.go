@@ -2400,24 +2400,28 @@ func (s *appServerSession) collectBrandEvidence(arguments map[string]any) (map[s
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 35*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "node", script, parsed.String(),
-		"--onboarding-fast", "--max-screenshots=0", "--emit-platform-result")
-	cmd.Dir = s.workDir
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("brand evidence collection timed out")
-		}
-		message := strings.TrimSpace(stderr.String())
-		if len(message) > 600 {
-			message = message[:600]
-		}
-		return nil, fmt.Errorf("brand evidence collection failed: %s", message)
+	args := []string{script, parsed.String(), "--onboarding-fast", "--max-screenshots=0", "--emit-platform-result"}
+	// A site that refuses this host (an error status or a bot check) refuses
+	// its local browser too, so the homepage goes to the hosted crawler, as
+	// reading any refused web page does.
+	hosted := parsed.Scheme == "https" && s.hostedRenderAvailable()
+	if hosted {
+		args = append(args, "--defer-refused-homepage")
 	}
-	for _, line := range strings.Split(stdout.String(), "\n") {
+	stdout, refused, err := runBrandCrawl(ctx, s.workDir, args, nil)
+	if refused {
+		page, hostedErr := s.crawlHosted(parsed.String(), webHostedHTMLFormat)
+		if hostedErr != nil {
+			slog.Warn("brand evidence: hosted homepage failed", "host", parsed.Hostname(), "error", hostedErr)
+			return nil, fmt.Errorf("brand evidence collection failed: the website refused automated reading and the hosted crawler could not read it either")
+		}
+		input, _ := json.Marshal(map[string]any{"finalUrl": page.FinalURL, "status": page.HTTPStatus, "html": page.HTML})
+		stdout, _, err = runBrandCrawl(ctx, s.workDir, append(args[:len(args)-1], "--hosted-homepage-stdin"), input)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range strings.Split(stdout, "\n") {
 		var event struct {
 			Type   string         `json:"type"`
 			Result map[string]any `json:"result"`
@@ -2427,6 +2431,37 @@ func (s *appServerSession) collectBrandEvidence(arguments map[string]any) (map[s
 		}
 	}
 	return nil, fmt.Errorf("brand evidence collector returned no structured result")
+}
+
+// brandCrawlRefusedExit is brand-crawl.mjs's exit code for a homepage that
+// refused this host under --defer-refused-homepage.
+const brandCrawlRefusedExit = 10
+
+func runBrandCrawl(ctx context.Context, dir string, args []string, stdin []byte) (string, bool, error) {
+	cmd := exec.CommandContext(ctx, "node", args...)
+	cmd.Dir = dir
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", false, fmt.Errorf("brand evidence collection timed out")
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == brandCrawlRefusedExit {
+			return "", true, nil
+		}
+		message := strings.TrimSpace(stderr.String())
+		if len(message) > 600 {
+			message = message[:600]
+		}
+		return "", false, fmt.Errorf("brand evidence collection failed: %s", message)
+	}
+	return stdout.String(), false, nil
 }
 
 func validateBrandAnalysisStage(arguments map[string]any) (string, map[string]any, error) {

@@ -30,13 +30,24 @@ const (
 )
 
 // webHostedPage is the input web-read.mjs --hosted-stdin turns into a page.
+// A homepage crawl for brand analysis asks for the page's HTML instead.
 type webHostedPage struct {
 	FinalURL    string `json:"finalUrl"`
 	HTTPStatus  int    `json:"httpStatus"`
 	Title       string `json:"title"`
 	Description string `json:"description"`
-	Markdown    string `json:"markdown"`
+	Markdown    string `json:"markdown,omitempty"`
+	HTML        string `json:"-"`
 }
+
+// The page content a hosted crawl returns: readable text for reading a page,
+// the page's own HTML where the brand collector extracts identity from markup.
+type webHostedFormat string
+
+const (
+	webHostedMarkdownFormat webHostedFormat = "markdown"
+	webHostedHTMLFormat     webHostedFormat = "rawHtml"
+)
 
 var webHostedContracts = struct {
 	sync.Mutex
@@ -69,14 +80,20 @@ func (s *appServerSession) hostedRenderAvailable() bool {
 	return ok
 }
 
-func webHostedArguments(address string) map[string]any {
+func webHostedArguments(address string, format webHostedFormat) map[string]any {
 	return map[string]any{"body": map[string]any{
-		"url": address, "formats": []any{"markdown"}, "onlyCleanContent": false, "proxy": "basic",
+		"url": address, "formats": []any{string(format)}, "onlyCleanContent": false, "proxy": "basic",
 	}}
 }
 
 // renderHosted renders one public https page with the hosted crawler.
 func (s *appServerSession) renderHosted(address string) (webHostedPage, error) {
+	return s.crawlHosted(address, webHostedMarkdownFormat)
+}
+
+// crawlHosted crawls one public https page with the hosted crawler and
+// returns the requested content.
+func (s *appServerSession) crawlHosted(address string, format webHostedFormat) (webHostedPage, error) {
 	parsed, err := url.Parse(address)
 	if err != nil || parsed.Scheme != "https" || strings.HasSuffix(strings.ToLower(parsed.Path), ".pdf") {
 		return webHostedPage{}, errors.New("the hosted crawler reads https HTML pages only")
@@ -113,9 +130,13 @@ func (s *appServerSession) renderHosted(address string) (webHostedPage, error) {
 		}
 		sum := sha256.Sum256([]byte(strings.Join([]string{runtime.WorkspaceID, runtime.BrandID, runtime.TaskID, address, revision,
 			fmt.Sprint(time.Now().Unix() / int64(webHostedContractTTL/time.Second))}, "\n")))
+		prefix := "tomako-web-read-"
+		if format == webHostedHTMLFormat {
+			prefix = "tomako-brand-home-"
+		}
 		data, err := call(map[string]any{"action": "execute", "operationId": webHostedOperation,
-			"requestId": "tomako-web-read-" + hex.EncodeToString(sum[:])[:40], "contractRevision": revision,
-			"arguments": webHostedArguments(address), "maxPriceUsd": webHostedMaxPriceUSD})
+			"requestId": prefix + hex.EncodeToString(sum[:])[:40], "contractRevision": revision,
+			"arguments": webHostedArguments(address, format), "maxPriceUsd": webHostedMaxPriceUSD})
 		if err != nil {
 			if attempt == 0 && strings.Contains(err.Error(), "HTTP 400") {
 				continue // usually a changed contract revision; describe again once
@@ -134,11 +155,15 @@ func (s *appServerSession) renderHosted(address string) (webHostedPage, error) {
 	}
 
 	page := webHostedPage{FinalURL: address, HTTPStatus: 200}
-	markdown, err := webHostedMarkdown(receipt.ResultID, call)
+	content, err := webHostedContent(receipt.ResultID, string(format), call)
 	if err != nil {
 		return webHostedPage{}, err
 	}
-	page.Markdown = markdown
+	if format == webHostedHTMLFormat {
+		page.HTML = content
+	} else {
+		page.Markdown = content
+	}
 	if data, err := call(map[string]any{"action": "read", "resultId": receipt.ResultID, "pointer": "/data/data/metadata"}); err == nil {
 		var envelope struct {
 			Data struct {
@@ -164,7 +189,7 @@ func (s *appServerSession) renderHosted(address string) (webHostedPage, error) {
 	}
 	slog.Info("codex web reader: hosted render", "host", parsed.Hostname(), "operation", webHostedOperation,
 		"costUsd", receipt.ActualCostUSD.String(), "elapsedMs", time.Since(began).Milliseconds(),
-		"chars", len(page.Markdown), "resultId", receipt.ResultID, "task", runtime.TaskID)
+		"format", string(format), "chars", len(content), "resultId", receipt.ResultID, "task", runtime.TaskID)
 	return page, nil
 }
 
@@ -178,7 +203,7 @@ func webHostedContract(origin, address string, refresh bool, call func(map[strin
 		return revision, nil
 	}
 	data, err := call(map[string]any{"action": "describe", "operationId": webHostedOperation, "view": "compact",
-		"arguments": webHostedArguments(address)})
+		"arguments": webHostedArguments(address, webHostedMarkdownFormat)})
 	if err != nil {
 		return "", err
 	}
@@ -196,9 +221,9 @@ func webHostedContract(origin, address string, refresh bool, call func(map[strin
 	return contract.ContractRevision, nil
 }
 
-func webHostedMarkdown(resultID string, call func(map[string]any) (json.RawMessage, error)) (string, error) {
+func webHostedContent(resultID, field string, call func(map[string]any) (json.RawMessage, error)) (string, error) {
 	var text strings.Builder
-	for _, pointer := range []string{"/data/data/markdown", "/data/markdown"} {
+	for _, pointer := range []string{"/data/data/" + field, "/data/" + field} {
 		offset := 0
 		for text.Len() < webHostedMaxChars {
 			data, err := call(map[string]any{"action": "read", "resultId": resultID, "pointer": pointer,
