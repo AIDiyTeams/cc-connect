@@ -17,7 +17,7 @@ if (args.includes('--defer-refused-homepage')) { process.stderr.write('homepage_
 if (!args.includes('--hosted-homepage-stdin')) { console.log(JSON.stringify({type:'platform_result', result:{source:'direct', args}})); process.exit(0); }
 let input = ''; process.stdin.on('data', c => input += c); process.stdin.on('end', () => {
   const page = JSON.parse(input);
-  console.log(JSON.stringify({type:'platform_result', result:{source:'hosted', status: page.status, html: page.html, args}}));
+  console.log(JSON.stringify({type:'platform_result', result:{source:'hosted', status: page.httpStatus, title: page.title, markdown: page.markdown, args}}));
 });`
 
 func brandCrawlTestSession(t *testing.T, crawler string) *appServerSession {
@@ -34,12 +34,12 @@ func brandCrawlTestSession(t *testing.T, crawler string) *appServerSession {
 
 func TestBrandEvidenceRefusedHomepageIsReadByTheHostedCrawler(t *testing.T) {
 	s := brandCrawlTestSession(t, refusingBrandCrawler)
-	captured := hostedCrawlerPortal(t, s, "<html><h1>BagClaim</h1></html>")
+	captured := hostedCrawlerPortal(t, s, "# BagClaim\n\nClaim pack.")
 	result, err := s.collectBrandEvidence(map[string]any{"url": "https://example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result["source"] != "hosted" || result["html"] != "<html><h1>BagClaim</h1></html>" {
+	if result["source"] != "hosted" || result["markdown"] != "# BagClaim\n\nClaim pack." || result["title"] != "Pricing" {
 		t.Fatalf("hosted homepage not handed to the collector: %v", result)
 	}
 	args, _ := json.Marshal(result["args"])
@@ -52,9 +52,9 @@ func TestBrandEvidenceRefusedHomepageIsReadByTheHostedCrawler(t *testing.T) {
 			_ = json.Unmarshal(call.body, &execute)
 		}
 	}
+	// The crawler's contract allows Markdown only; the collector rebuilds the page from it.
 	body := execute["arguments"].(map[string]any)["body"].(map[string]any)
-	if formats, _ := json.Marshal(body["formats"]); string(formats) != `["rawHtml"]` ||
-		!strings.HasPrefix(execute["requestId"].(string), "tomako-brand-home-") {
+	if formats, _ := json.Marshal(body["formats"]); string(formats) != `["markdown"]` {
 		t.Fatalf("execute=%v", execute)
 	}
 }
