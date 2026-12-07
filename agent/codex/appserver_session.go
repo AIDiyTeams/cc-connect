@@ -2410,12 +2410,12 @@ func (s *appServerSession) collectBrandEvidence(arguments map[string]any) (map[s
 	}
 	stdout, refused, err := runBrandCrawl(ctx, s.workDir, args, nil)
 	if refused {
-		page, hostedErr := s.crawlHosted(parsed.String(), webHostedHTMLFormat)
+		page, hostedErr := s.renderHosted(parsed.String())
 		if hostedErr != nil {
 			slog.Warn("brand evidence: hosted homepage failed", "host", parsed.Hostname(), "error", hostedErr)
 			return nil, fmt.Errorf("brand evidence collection failed: the website refused automated reading and the hosted crawler could not read it either")
 		}
-		input, _ := json.Marshal(map[string]any{"finalUrl": page.FinalURL, "status": page.HTTPStatus, "html": page.HTML})
+		input, _ := json.Marshal(page)
 		stdout, _, err = runBrandCrawl(ctx, s.workDir, append(args[:len(args)-1], "--hosted-homepage-stdin"), input)
 	}
 	if err != nil {
