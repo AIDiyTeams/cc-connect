@@ -920,7 +920,10 @@ func appServerModeSettings(mode string) (approval string, sandbox string) {
 func (s *appServerSession) applyThreadRuntimeState(workDir, model string, effort *string) {
 	s.runtimeMu.Lock()
 	defer s.runtimeMu.Unlock()
-	if dir := strings.TrimSpace(workDir); dir != "" {
+	// On the desktop a conversation opened in a project folder reports that
+	// folder as its cwd; s.workDir stays Tomako's own workspace, or every later
+	// turn loses the working folder and Tomako's files land in the project.
+	if dir := strings.TrimSpace(workDir); dir != "" && (s.localMachine == nil || strings.TrimSpace(s.runtime.WorkingDir) == "") {
 		s.workDir = dir
 	}
 	if m := strings.TrimSpace(model); m != "" {
