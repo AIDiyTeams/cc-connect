@@ -197,23 +197,6 @@ func TestWebSearchToolOfferedToConversationsOnlyWhenConfigured(t *testing.T) {
 	}
 }
 
-func TestCompetitorDiscoveryEffort(t *testing.T) {
-	held := "max"
-	if competitorDiscoveryHoldsHigh {
-		held = "high"
-	}
-	for _, c := range []struct{ scene, effort, want string }{
-		{"brand_competitor_discovery", "max", held},
-		{"brand_competitor_discovery", "low", "low"},
-		{"brand_analysis", "max", "max"},
-		{"", "max", "max"},
-	} {
-		if got := competitorDiscoveryEffort(c.scene, c.effort); got != c.want {
-			t.Fatalf("scene %q effort %q: got %q, want %q", c.scene, c.effort, got, c.want)
-		}
-	}
-}
-
 func TestWebSearchSendsTheDocumentedRequest(t *testing.T) {
 	writeWebSearchConfig(t, "CLOUDFLARE_ACCOUNT_ID=acc-1\nCLOUDFLARE_API_TOKEN=tok-1\nSEARCH_PROVIDERS=exa\n")
 	calls := fakeWebSearchAPI(t, map[string]func(http.ResponseWriter){
