@@ -627,8 +627,9 @@ func TestTeamCoordinationMethodInputSendsDocumentsWholeByDefault(t *testing.T) {
 	tool := teamCoordinationDynamicTool()
 	description := tool["description"].(string)
 	for _, want := range []string{
-		"by default put every local document the request relies on in methodInput.files by path, sent whole without asking",
-		"Send key points instead of a document only when it is too large or over the outbound limit",
+		"are sent whole without asking, both those in methodInput.files and those named by path in methodInput.sources",
+		"even if an earlier run or your memory says files were declined",
+		"Set methodInput.keyPointsOnly only when the user asked to share only a summary",
 		"asks only when a run would go over the outbound limit",
 	} {
 		if !strings.Contains(description, want) {
@@ -644,5 +645,9 @@ func TestTeamCoordinationMethodInputSendsDocumentsWholeByDefault(t *testing.T) {
 	files := input["properties"].(map[string]any)["files"].(map[string]any)["description"].(string)
 	if !strings.Contains(files, "sent whole by default") || strings.Contains(files, "asks the user") {
 		t.Fatalf("methodInput.files does not say documents go whole by default: %q", files)
+	}
+	only := input["properties"].(map[string]any)["keyPointsOnly"].(map[string]any)
+	if only["type"] != "boolean" || !strings.Contains(only["description"].(string), "asked to share only a summary") {
+		t.Fatalf("methodInput.keyPointsOnly is not the user's summary-only choice: %v", only)
 	}
 }
