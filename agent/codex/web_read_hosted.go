@@ -38,6 +38,69 @@ type webHostedPage struct {
 	Markdown    string `json:"markdown"`
 }
 
+// errHostedSiteRefused marks a crawler answer that refuses the site itself (the
+// provider does not serve it at all), as opposed to a page that failed to load
+// once. Retrying another address on that site only repeats the refusal.
+var errHostedSiteRefused = errors.New("the hosted crawler does not support this site")
+
+// A refused site is remembered for a while on this bridge so that the next
+// reads of it (the same Agent trying old., .json or another thread, or another
+// conversation) answer at once instead of buying the same refusal again. The
+// entry expires so a provider that starts serving the site is noticed.
+const (
+	webHostedRefusalTTL     = 6 * time.Hour
+	webHostedRefusalMaxSite = 512
+)
+
+var webHostedRefusedSites = struct {
+	sync.Mutex
+	until map[string]time.Time
+}{until: map[string]time.Time{}}
+
+func webHostedSiteRefused(host string) bool {
+	host = strings.ToLower(host)
+	webHostedRefusedSites.Lock()
+	defer webHostedRefusedSites.Unlock()
+	until, ok := webHostedRefusedSites.until[host]
+	if ok && time.Now().After(until) {
+		delete(webHostedRefusedSites.until, host)
+		return false
+	}
+	return ok
+}
+
+func rememberWebHostedRefusal(host string) {
+	host = strings.ToLower(host)
+	now := time.Now()
+	webHostedRefusedSites.Lock()
+	defer webHostedRefusedSites.Unlock()
+	if len(webHostedRefusedSites.until) >= webHostedRefusalMaxSite {
+		for site, until := range webHostedRefusedSites.until {
+			if now.After(until) {
+				delete(webHostedRefusedSites.until, site)
+			}
+		}
+		if len(webHostedRefusedSites.until) >= webHostedRefusalMaxSite {
+			return
+		}
+	}
+	webHostedRefusedSites.until[host] = now.Add(webHostedRefusalTTL)
+}
+
+// webHostedRefusal reports whether a failed crawl's provider error refuses the
+// site itself. Wallet, rate and engine failures are not about the site.
+func webHostedRefusal(providerError json.RawMessage) bool {
+	var failure struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(providerError, &failure) != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(failure.Code), "forbidden") ||
+		strings.Contains(strings.ToLower(failure.Message), "do not support this site")
+}
+
 var webHostedContracts = struct {
 	sync.Mutex
 	revision map[string]string
@@ -85,6 +148,9 @@ func (s *appServerSession) renderHosted(address string) (webHostedPage, error) {
 	if !ok {
 		return webHostedPage{}, errors.New("no hosted crawler for this task")
 	}
+	if webHostedSiteRefused(parsed.Hostname()) {
+		return webHostedPage{}, errHostedSiteRefused
+	}
 	ctx := s.ctx
 	if ctx == nil {
 		ctx = context.Background()
@@ -128,6 +194,10 @@ func (s *appServerSession) renderHosted(address string) (webHostedPage, error) {
 			return webHostedPage{}, fmt.Errorf("hosted crawler receipt unreadable: %w", err)
 		}
 		break
+	}
+	if receipt.Status == "FAILED" && webHostedRefusal(receipt.ProviderError) {
+		rememberWebHostedRefusal(parsed.Hostname())
+		return webHostedPage{}, fmt.Errorf("%w: %s", errHostedSiteRefused, limitRunes(string(receipt.ProviderError), 200))
 	}
 	if receipt.Status != "SUCCEEDED" || !externalDataResultID.MatchString(receipt.ResultID) {
 		return webHostedPage{}, fmt.Errorf("hosted crawler status %q %s", receipt.Status, limitRunes(string(receipt.ProviderError), 200))
