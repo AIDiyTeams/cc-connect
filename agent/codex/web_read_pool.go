@@ -3,6 +3,7 @@ package codex
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/url"
 	"os"
@@ -191,11 +192,23 @@ func (s *appServerSession) readPage(script, address string, extra []string, rend
 	_ = json.Unmarshal([]byte(output), &need)
 
 	hosted := s.hostedRenderAvailable()
-	triedHosted := false
+	triedHosted, siteRefused := false, false
+	agentFormat := strings.Contains(strings.Join(extra, " "), "--format=agent")
+	// noteRefusal tells the Agent that the crawler refuses the whole site, so it
+	// stops trying other addresses there and turns to another source. A page a
+	// local browser did render needs no note; the directly fetched text of a
+	// refused page always gets it.
+	noteRefusal := func(output string, rendered bool) string {
+		if !siteRefused || !agentFormat || (rendered && webReaderOutputRead(output)) {
+			return output
+		}
+		return webHostedRefusalNote(address) + output
+	}
 	tryHosted := func() (string, bool, bool) {
 		triedHosted = true
 		page, err := s.renderHosted(address)
 		if err != nil {
+			siteRefused = errors.Is(err, errHostedSiteRefused)
 			slog.Warn("codex web reader: hosted render failed", "host", webReadHost(address), "error", err)
 			return "", false, false
 		}
@@ -226,7 +239,7 @@ func (s *appServerSession) readPage(script, address string, extra []string, rend
 		output, truncated, err := s.runWebReader(append(append([]string{}, base...), renderFlag, "--prefetched"), limit)
 		release()
 		if err == nil && (webReaderOutputRead(output) || !hosted || triedHosted) {
-			return output, truncated, nil
+			return noteRefusal(output, true), truncated, nil
 		}
 		if err != nil {
 			slog.Warn("codex web reader: browser render failed", "host", webReadHost(address), "error", err)
@@ -246,10 +259,17 @@ func (s *appServerSession) readPage(script, address string, extra []string, rend
 	if err != nil {
 		return "", false, err
 	}
-	if strings.Contains(strings.Join(extra, " "), "--format=agent") {
+	if agentFormat {
 		output = "[No browser render was available for this page; this is the directly fetched text.]\n" + output
 	}
-	return output, truncated, nil
+	return noteRefusal(output, false), truncated, nil
+}
+
+func webHostedRefusalNote(address string) string {
+	host := webReadHost(address)
+	return "[Tomako's hosted crawler does not support " + host + ", and the site refuses this server's own address. " +
+		"Other addresses on the same site (another subdomain such as old. or m., a .json or API endpoint, another post or page) will be refused the same way: do not retry them. " +
+		"Use what search results already show, find the same facts in another source, or say that this page could not be read.]\n"
 }
 
 // runDirectRead runs one reader process that never starts a browser, on the

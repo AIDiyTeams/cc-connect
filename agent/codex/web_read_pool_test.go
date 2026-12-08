@@ -294,3 +294,64 @@ func TestWebReadRefusedPageDoesNotQueueForABrowserAfterTheCrawlerFails(t *testin
 		t.Fatalf("waited %s for a local browser after the crawler failed", elapsed)
 	}
 }
+
+// A crawler that refuses the site itself (Reddit, for one) is told to the Agent
+// once, and later reads of that site do not buy the same refusal again.
+func TestWebReadSiteTheCrawlerRefusesIsNotRetried(t *testing.T) {
+	dir := isolateBrowserSlots(t, 1)
+	holdAllBrowserSlots(t, dir, 1)
+	t.Cleanup(func() {
+		webHostedRefusedSites.Lock()
+		webHostedRefusedSites.until = map[string]time.Time{}
+		webHostedRefusedSites.Unlock()
+	})
+	s := webReadTestSession(t, strings.Replace(renderNeedingReader, "'incomplete'", "'refused'", 1))
+	s.runtime.MachineCapabilityToken = "machine-capability-secret"
+	executes := 0
+	externalDataTestServer(t, s, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/describe"):
+			_, _ = io.WriteString(w, `{"code":0,"data":{"operation_id":"post_firecrawl_scrape","contractRevision":"rev-9","execution_supported":true}}`)
+		case strings.HasSuffix(r.URL.Path, "/execute"):
+			executes++
+			_, _ = io.WriteString(w, `{"code":0,"data":{"status":"FAILED","providerError":{"code":"forbidden","message":"We apologize for the inconvenience but we do not support this site."}}}`)
+		}
+	})
+	for _, address := range []string{"https://www.reddit.com/r/a/comments/1/x/", "https://www.reddit.com/r/a/comments/1/x/.json"} {
+		out, err := s.readWebPage(map[string]any{"url": address})
+		if err != nil || !strings.Contains(out, "does not support www.reddit.com") || !strings.Contains(out, "do not retry them") {
+			t.Fatalf("refusal not told to the Agent: %q %v", out, err)
+		}
+	}
+	if executes != 1 {
+		t.Fatalf("the refused site was bought %d times", executes)
+	}
+}
+
+// A failure that is not about the site (an empty wallet) is neither remembered
+// nor reported as a refused site.
+func TestWebReadCrawlerFailureThatIsNotARefusalIsRetried(t *testing.T) {
+	dir := isolateBrowserSlots(t, 1)
+	holdAllBrowserSlots(t, dir, 1)
+	s := webReadTestSession(t, strings.Replace(renderNeedingReader, "'incomplete'", "'refused'", 1))
+	s.runtime.MachineCapabilityToken = "machine-capability-secret"
+	executes := 0
+	externalDataTestServer(t, s, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/describe"):
+			_, _ = io.WriteString(w, `{"code":0,"data":{"operation_id":"post_firecrawl_scrape","contractRevision":"rev-9","execution_supported":true}}`)
+		case strings.HasSuffix(r.URL.Path, "/execute"):
+			executes++
+			_, _ = io.WriteString(w, `{"code":0,"data":{"status":"FAILED","providerError":{"code":"insufficient_wallet_balance","message":"The wallet is empty"}}}`)
+		}
+	})
+	for i := 0; i < 2; i++ {
+		out, err := s.readWebPage(map[string]any{"url": "https://example.org/page"})
+		if err != nil || strings.Contains(out, "does not support") {
+			t.Fatalf("a wallet failure read as a refused site: %q %v", out, err)
+		}
+	}
+	if executes != 2 {
+		t.Fatalf("executes=%d", executes)
+	}
+}
