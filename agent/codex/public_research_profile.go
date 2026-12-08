@@ -101,6 +101,12 @@ func (s *appServerSession) resumedResearchProfileChanged(threadID, path string) 
 		return s.publicResearch()
 	}
 	base := entry.Payload.BaseInstructions.Text
+	// Fenced application threads end their base instructions with the static
+	// sandbox note (shareFencedPromptPrefix). The profile markers precede it;
+	// read them without it, or every resume after a restart looks like a profile
+	// change and starts an empty thread (Test 2026-12-08: a first-visit repair
+	// lost its research and returned no cards).
+	base = strings.TrimSuffix(strings.TrimRight(base, "\n"), "\n\n"+fencedSandboxNote)
 	// The first shipped profile had no marker. Accept its exact pinned text so
 	// existing Test threads can also return to the ordinary execution tools.
 	legacyBase := strings.TrimPrefix(publicResearchBaseInstructions, publicResearchProfileMarker+"\n")
