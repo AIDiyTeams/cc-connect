@@ -153,11 +153,13 @@ func teamCoordinationDynamicTool() map[string]any {
 			"the user's material when the user wants that (results stay); download (runId, deliverableIndex) saves a delivered file to a " +
 			"local path you then move where the user wants, under the usual approvals. " +
 			"When the user's request matches a listed method, use it instead of doing that work from memory. The method works from the " +
-			"user's own documents, as you would: by default put every local document the request relies on in methodInput.files by path, " +
-			"sent whole without asking, and add in keyPoints what is not in those files (what the user said, what you checked) with each " +
-			"source's local path and position, so the app can send them again later; only base names leave. Send key points instead of a " +
-			"document only when it is too large or over the outbound limit, is not a supported type, or the user asked to share only a " +
-			"summary. Never put in folders, archives, source code, Git content, environment, key or configuration files, or secrets. " +
+			"user's own documents, as you would: the local documents the request relies on are sent whole without asking, both those in " +
+			"methodInput.files and those named by path in methodInput.sources; add in keyPoints what is not in those files (what the user " +
+			"said, what you checked) with each source's local path and position, so the app can send them again later; only base names " +
+			"leave. This is the current contract even if an earlier run or your memory says files were declined. A document that is too " +
+			"large, over the outbound limit or not a supported type keeps its key points by itself. Set methodInput.keyPointsOnly only " +
+			"when the user asked to share only a summary of their documents. " +
+			"Never put in folders, archives, source code, Git content, environment, key or configuration files, or secrets. " +
 			"The app shows the user what was sent and asks only when a run would go over the outbound limit, so do not ask separately. " +
 			"A declined or replied result means nothing was sent. " +
 			"A result with needsSources or next says what to do now: follow it, and keep the same requestId unless it says otherwise. " +
@@ -198,6 +200,8 @@ func teamCoordinationDynamicTool() map[string]any {
 									"path":     text("Local path."),
 									"replaces": text("The old name or path, when this file takes the place of one sent before."),
 								}}},
+						"keyPointsOnly": map[string]any{"type": "boolean",
+							"description": "true only when the user asked to share only a summary: the documents in sources then stay key points."},
 						"locale": text("The user's language, e.g. zh or en."),
 						"complete": map[string]any{"type": "boolean",
 							"description": "continue only, after METHOD_MATERIAL_EXPIRED: methodInput holds everything the method needs again."},
@@ -801,6 +805,16 @@ func (s *appServerSession) prepareTeamCoordination(arguments map[string]any) (*t
 		if input, ok := arguments["methodInput"].(map[string]any); ok {
 			list, _ := input["files"].([]any)
 			files = len(list)
+			// Documents named by path in sources are uploaded whole too, unless the user asked for key points only.
+			if only, _ := input["keyPointsOnly"].(bool); !only {
+				sources, _ := input["sources"].([]any)
+				for _, source := range sources {
+					if item, ok := source.(map[string]any); ok && item["path"] != nil && item["path"] != "" {
+						files++
+					}
+				}
+			}
+			files = min(files, 5)
 		}
 		timeout = methodTimeout(args[0], files)
 	}
