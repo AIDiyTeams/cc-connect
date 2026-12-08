@@ -1367,6 +1367,12 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 	}
 	if policy != "" {
 		prefix := defaultModePrefix
+		// The scratch path differs for every conversation, so it follows the
+		// policy: everything before it is identical across users and stays in
+		// the model provider's prompt cache. Placed first, it ended the shared
+		// prefix at about 15k tokens and every new conversation reprocessed the
+		// rest (measured on Test, 2026-12-08).
+		scratchFact := ""
 		// Describe only the directory prepared for this fenced workspace. A
 		// resumed thread may report another cwd; never advertise its old path.
 		if tmpDir := envValue(s.extraEnv, "TMPDIR"); s.runtime.ToolProfile != core.ToolProfilePublicResearch && strings.TrimSpace(s.permissionsProfile) != "" &&
@@ -1379,16 +1385,20 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 				scratch = s.sandboxScratchDir
 			}
 			if conversationScratchReady(scratch) {
-				prefix += fmt.Sprintf("Scratch files: use unique paths under %q (TMPDIR), this conversation's own temporary directory shared by shell and view_image. /tmp is command-local and disappears. Keep deliverables in their intended locations.\n\n", scratch)
+				scratchFact = fmt.Sprintf("Scratch files: use unique paths under %q (TMPDIR), this conversation's own temporary directory shared by shell and view_image. /tmp is command-local and disappears. Keep deliverables in their intended locations.", scratch)
 			} else {
-				prefix += fmt.Sprintf("Scratch files: use unique paths under %q (TMPDIR), the prepared workspace temporary directory shared by shell and view_image. /tmp is command-local and disappears. Keep deliverables in their intended locations.\n\n", tmpDir)
+				scratchFact = fmt.Sprintf("Scratch files: use unique paths under %q (TMPDIR), the prepared workspace temporary directory shared by shell and view_image. /tmp is command-local and disappears. Keep deliverables in their intended locations.", tmpDir)
 			}
 		}
 		if plan {
 			// Codex's Plan mode rules lead; the application's instructions follow them.
 			prefix = planModeTemplate + planModeApplicationHeading + strings.TrimPrefix(prefix, defaultModePrefix)
 		}
-		instructions = prefix + policy
+		text := prefix + policy
+		if scratchFact != "" {
+			text += "\n\n" + scratchFact
+		}
+		instructions = text
 	}
 	var effort any
 	if s.effort != "" {
