@@ -48,14 +48,48 @@ func TestPreparedTemporaryDirectoryIsVisibleOnlyToItsManagedFencedSession(t *tes
 				if tc.policy == "" && settings["developer_instructions"] != nil {
 					t.Fatal("revocation must still clear the developer policy")
 				}
-				if tc.policy != "" && !strings.HasSuffix(text, tc.policy) {
-					t.Fatal("current application policy must remain intact and last")
+				// The policy stays intact; only the per-conversation scratch fact may follow it,
+				// so that the text before it is shared across users in the prompt cache.
+				if tc.policy != "" {
+					at := strings.Index(text, tc.policy)
+					if at < 0 {
+						t.Fatal("current application policy must remain intact")
+					}
+					if rest := text[at+len(tc.policy):]; rest != "" && !strings.HasPrefix(rest, "\n\nScratch files: ") {
+						t.Fatalf("only the scratch fact may follow the policy, got %q", rest)
+					}
 				}
 				if settings["model"] != "unchanged-model" || settings["reasoning_effort"] != "high" || s.CurrentSessionID() != "existing-thread" {
 					t.Fatal("environment facts changed the model, effort or thread")
 				}
 			}
 		})
+	}
+}
+
+func TestDeveloperInstructionsAreIdenticalAcrossConversationsUntilTheScratchFact(t *testing.T) {
+	policy := "Shared application policy"
+	texts := make([]string, 0, 2)
+	for _, name := range []string{"workspace-a", "workspace-b"} {
+		workDir := filepath.Join(t.TempDir(), name)
+		if err := os.Mkdir(workDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		env, err := prepareFencedEnvironment(workDir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &appServerSession{workDir: workDir, permissionsProfile: "fence", extraEnv: env, developerInstructionsManaged: true,
+			runtime: core.SessionRuntime{DeveloperInstructions: policy}}
+		text, _ := s.turnDeveloperInstructions()["settings"].(map[string]any)["developer_instructions"].(string)
+		if !strings.Contains(text, workDir) {
+			t.Fatal("the conversation must still be told its scratch directory")
+		}
+		texts = append(texts, text)
+	}
+	shared := func(text string) string { return text[:strings.Index(text, policy)+len(policy)] }
+	if shared(texts[0]) != shared(texts[1]) {
+		t.Fatal("per-conversation paths must come after the shared policy so the provider can cache it across users")
 	}
 }
 
