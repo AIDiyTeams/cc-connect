@@ -407,6 +407,21 @@ func TestResumedResearchThreadRestartsWhenExternalDataShapeChanges(t *testing.T)
 			if s.resumedResearchProfileChanged("", rollout) {
 				t.Fatal("a thread created with the current shape reads as changed")
 			}
+			// Fenced application threads store the same base followed by the static sandbox note.
+			params, config := map[string]any{"baseInstructions": s.baseInstructionsOverride()}, map[string]any{}
+			s.permissionsProfile = "tomako"
+			s.shareFencedPromptPrefix(params, config)
+			s.permissionsProfile = ""
+			write(params["baseInstructions"].(string))
+			if s.resumedResearchProfileChanged("", rollout) {
+				t.Fatal("a fenced thread created with the current shape reads as changed")
+			}
+			if tc.wantChanged {
+				write(tc.previous + "\n\n" + fencedSandboxNote + "\n")
+				if !s.resumedResearchProfileChanged("", rollout) {
+					t.Fatal("the sandbox note hid a real profile change")
+				}
+			}
 		})
 	}
 }
