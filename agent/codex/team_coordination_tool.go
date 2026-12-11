@@ -136,8 +136,9 @@ func teamCoordinationDynamicTool() map[string]any {
 			"(delivered) and note (required when returned). operation=report puts, for the user request the work serves (sourceMessageId), " +
 			"the decisions only the user can make (asks) and the closing sentence on the team card. " +
 			"operation=task keeps this conversation as a task the user follows from their task list and from a card under your reply. " +
-			"Record it (title, taskState=working) when the user asks for work that takes a while and produces something (research, " +
-			"lists, drafts, changes), not for questions, chat or quick answers. Do not ask whether to record it: carry on with the work " +
+			"Record it (title, taskState=working) only for large work: it takes many steps to deliver, or delivering it clearly leads on " +
+			"to several further steps the user will certainly want. A request delivered in one go (one image, one post, one draft, one " +
+			"lookup) is not a task, nor are questions, chat or quick answers; when unsure, do not record. Do not ask whether to record it: carry on with the work " +
 			"and say in one short sentence that you recorded it as a task. The title names the action and the business result, in the " +
 			"user's language; taskGoal says what it is for and taskNow where it stands. Work started from a growth opportunity is a task too. " +
 			"Your plan's steps are the task's progress, so keep them current and complete a step only when its result is really done. " +
