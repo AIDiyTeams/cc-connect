@@ -63,7 +63,7 @@ func TestTeamCoordinationToolOfferedOnlyWithTrustedCmoAuthority(t *testing.T) {
 	}
 	schema := teamCoordinationDynamicTool()["inputSchema"].(map[string]any)
 	operation := schema["properties"].(map[string]any)["operation"].(map[string]any)
-	if strings.Join(operation["enum"].([]string), ",") != "context,handoff,status,message,outcome,review,report,task,method" ||
+	if strings.Join(operation["enum"].([]string), ",") != "context,handoff,status,message,outcome,review,report,task,hire,method" ||
 		strings.Join(schema["required"].([]string), ",") != "operation" {
 		t.Fatalf("schema drifted from the documented operations: %#v", schema)
 	}
@@ -179,6 +179,10 @@ func TestTeamCoordinationArgumentsMapToTheHelperContract(t *testing.T) {
 			`{"goal":"让比价用户看到现价","now":"邮件已发出","state":"DONE"}`},
 		{"task ignores a handoff field carried over", map[string]any{"operation": "task", "title": "Reddit 清单", "brief": "研究 Reddit", "planId": testPlanID}, nil,
 			`{"state":"WORKING","title":"Reddit 清单"}`},
+		{"hire advice after the work", map[string]any{"operation": "hire", "sourceMessageId": "cmsg-user", "kindId": "social-content", "reason": " 它有内容库和账号风格 "}, nil,
+			`{"kindId":"social-content","reason":"它有内容库和账号风格","sourceMessageId":"cmsg-user"}`},
+		{"hire advice holding the work", map[string]any{"operation": "hire", "sourceMessageId": "cmsg-user", "kindId": "social-content", "reason": "r", "title": "三个月内容规划", "brief": "完整说明"}, nil,
+			`{"brief":"完整说明","kindId":"social-content","reason":"r","sourceMessageId":"cmsg-user","title":"三个月内容规划"}`},
 		{"method catalog", map[string]any{"operation": "method", "methodAction": "catalog", "runId": ""}, []string{"catalog"}, ""},
 		{"method run", map[string]any{"operation": "method", "methodAction": "run", "methodId": "business_plan", "requestId": "bp-1",
 			"methodInput": map[string]any{"request": "Seed deck", "sources": []any{map[string]any{"name": "model.xlsx"}}}}, []string{"run"},
@@ -252,6 +256,8 @@ func TestTeamCoordinationArgumentsMapToTheHelperContract(t *testing.T) {
 		"long review note":        {"operation": "review", "planId": testPlanID, "verdict": "returned", "note": strings.Repeat("字", 501)},
 		"report without request":  {"operation": "report", "closing": "Done."},
 		"unknown task state":      {"operation": "task", "title": "t", "taskState": "dismissed"},
+		"hire without a reason":   {"operation": "hire", "sourceMessageId": "cmsg-user", "kindId": "social-content"},
+		"held work without title": {"operation": "hire", "sourceMessageId": "cmsg-user", "kindId": "social-content", "reason": "r", "brief": "b"},
 		"ask on a working task":   {"operation": "task", "title": "t", "ask": "?"},
 		"long task title":         {"operation": "task", "title": strings.Repeat("字", 121)},
 		"long task now":           {"operation": "task", "title": "t", "taskNow": strings.Repeat("字", 301)},

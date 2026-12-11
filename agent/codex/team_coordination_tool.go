@@ -72,6 +72,7 @@ var teamCoordinationOperationFields = map[string]map[string]bool{
 	"review":  {"planId": true, "verdict": true, "delivered": true, "note": true},
 	"report":  {"sourceMessageId": true, "asks": true, "closing": true},
 	"task":    {"title": true, "taskState": true, "ask": true, "taskGoal": true, "taskNow": true},
+	"hire":    {"sourceMessageId": true, "kindId": true, "reason": true, "title": true, "brief": true},
 	"method": {"methodAction": true, "methodId": true, "runId": true, "requestId": true, "methodInput": true,
 		"deliverableIndex": true},
 }
@@ -82,6 +83,7 @@ var teamCoordinationSchemaFields = map[string]bool{
 	"deliverables": true, "authorized": true, "verdict": true, "delivered": true, "asks": true, "closing": true,
 	"methodAction": true, "methodId": true, "runId": true, "requestId": true, "methodInput": true,
 	"deliverableIndex": true, "taskState": true, "ask": true, "taskGoal": true, "taskNow": true,
+	"kindId": true, "reason": true,
 }
 
 // Portal's bounds for what the team card shows; the same numbers as CmoHandoff,
@@ -110,11 +112,11 @@ func teamCoordinationHelperFallback(ownComputer bool) string {
 		" is not among your tools in this conversation (a conversation keeps the tools it started with), " +
 		"perform the same CMO operations with the Skills-OL helper instead: " +
 		"CMO_API='<trusted [CMO_API=...] value of this turn>' node \"${SKILLS_OL_DIR:?}/cmo-handoff.mjs\" " +
-		"context|handoff|status <planId>|message <planId>|outcome <planId> <outcomeId>|review <planId>|report|task|" + methods +
+		"context|handoff|status <planId>|message <planId>|outcome <planId> <outcomeId>|review <planId>|report|task|hire|" + methods +
 		"Use it the same way for methods when the tool has no operation=method or its methodAction has no continue. The helper attaches " +
 		"current authority: never read, print or pass tokens or nonces, or hand-write HTTP. handoff takes {sourceMessageId," +
 		"contextMessageIds,employeeId,executionKind,title,brief,deliverables,authorized}, message takes {note,sourceMessageId} (either or both), " +
-		"review takes {verdict,delivered,note}, report takes {sourceMessageId,asks,closing}, task takes {title,state,ask} (state WORKING, NEEDS_YOU or DONE), each as one JSON object on stdin, built with a " +
+		"review takes {verdict,delivered,note}, report takes {sourceMessageId,asks,closing}, task takes {title,state,ask} (state WORKING, NEEDS_YOU or DONE), hire takes {sourceMessageId,kindId,reason,title,brief}, each as one JSON object on stdin, built with a " +
 		"JSON library or quoted heredoc; never shell-interpolate user text. Exit 0 prints the receipt; otherwise " +
 		"stderr gives the HTTP status, code and reason."
 }
@@ -146,6 +148,14 @@ func teamCoordinationDynamicTool() map[string]any {
 			"(taskState=needs_you with ask) or it is delivered (taskState=done; keep needs_you if the user must still act). " +
 			"One task per conversation; later calls update it. " +
 			"If the receipt says the user does not want it tracked, do not record it again. " +
+			"operation=hire puts a card under your reply that lets the user hire a platform employee from context.kinds with hired=false, " +
+			"when that employee's own working method would clearly do this kind of work better than you can. It never blocks the work, " +
+			"and you weigh how demanding the request is and how closely it matches that employee's job. " +
+			"A basic request: do it yourself first, then call hire with sourceMessageId, kindId and reason only, and add one short sentence " +
+			"that this employee would do such work better from now on. A demanding request that sits squarely in that employee's job: " +
+			"call hire with title and brief (the complete job for the new employee) before doing it, tell the user in a sentence why " +
+			"and that the job starts by itself once they hire, and end the turn; if the user says to go ahead without hiring, do it yourself. " +
+			"One card per reply, none for an employee already on the team, never for a custom role, and not again for a kind the user declined in this conversation. " +
 			"operation=method calls a Tomako cloud method listed in context.methods (methodAction=catalog lists them): " +
 			"methodAction=run with methodId, a requestId you keep for retries and methodInput; the method runs in the cloud and its " +
 			"result or the list of what it is missing comes back to this conversation as a new turn, so end your turn after run. " +
@@ -170,7 +180,7 @@ func teamCoordinationDynamicTool() map[string]any {
 			"type": "object", "additionalProperties": false, "required": []string{"operation"},
 			"properties": map[string]any{
 				"operation": map[string]any{"type": "string",
-					"enum": []string{"context", "handoff", "status", "message", "outcome", "review", "report", "task", "method"}},
+					"enum": []string{"context", "handoff", "status", "message", "outcome", "review", "report", "task", "hire", "method"}},
 				"methodAction": map[string]any{"type": "string", "enum": []string{"catalog", "run", "continue", "status", "stop", "clear", "download"}},
 				"methodId":     text("method run: the methodId from context.methods."),
 				"runId":        text("method continue, status, stop, clear and download: the mr-... runId from a method receipt."),
@@ -212,6 +222,8 @@ func teamCoordinationDynamicTool() map[string]any {
 				"outcomeId":       text("outcome: the id of an outcome listed for that work in TEAM IN THIS CONVERSATION."),
 				"executionKind":   map[string]any{"type": "string", "enum": []string{"conversation", "content", "kol_discovery"}},
 				"title":           text("handoff: short task title. task: action and business result, up to 120 characters; required the first time."),
+				"kindId":          text("hire: kindId of a context.kinds entry with hired=false."),
+				"reason":          text("hire: what this employee would do better for this kind of work, one sentence in the user's language, up to 300 characters."),
 				"taskState":       map[string]any{"type": "string", "enum": []string{"working", "needs_you", "done"}, "description": "task: where the work stands; working when omitted."},
 				"ask":             text("task with taskState=needs_you: the one thing only the user can do or decide, up to 300 characters."),
 				"taskGoal":        text("task: what the work is for, the result the user wants, one sentence up to 200 characters; kept when omitted."),
@@ -397,7 +409,7 @@ func teamCoordinationRequest(arguments map[string]any) (operation string, args [
 	operation, _ = arguments["operation"].(string)
 	fields, known := teamCoordinationOperationFields[operation]
 	if !known {
-		return "", nil, nil, fmt.Errorf("operation must be context, handoff, status, message, outcome, review, report, task or method")
+		return "", nil, nil, fmt.Errorf("operation must be context, handoff, status, message, outcome, review, report, task, hire or method")
 	}
 	for key, value := range arguments {
 		if key == "operation" {
@@ -469,6 +481,9 @@ func teamCoordinationRequest(arguments map[string]any) (operation string, args [
 	case "task":
 		stdin, err = teamCoordinationTask(arguments)
 		return operation, nil, stdin, err
+	case "hire":
+		stdin, err = teamCoordinationHire(arguments)
+		return operation, nil, stdin, err
 	case "method":
 		args, stdin, err = teamCoordinationMethod(arguments)
 		return operation, args, stdin, err
@@ -517,6 +532,34 @@ func teamCoordinationRequest(arguments map[string]any) (operation string, args [
 	}
 	stdin, _ = json.Marshal(handoff)
 	return operation, nil, stdin, nil
+}
+
+// teamCoordinationHire carries the coordinator's hire advice; when to give it, and whether the work waits, is the Agent's call.
+func teamCoordinationHire(arguments map[string]any) ([]byte, error) {
+	body := map[string]any{}
+	for field, limit := range map[string]int{"sourceMessageId": 64, "kindId": 64, "reason": 300} {
+		value, err := teamCoordinationText(arguments[field], field, limit)
+		if err != nil {
+			return nil, err
+		}
+		body[field] = strings.TrimSpace(value)
+	}
+	held := !emptyToolArgument(arguments["brief"])
+	if held {
+		brief, err := teamCoordinationText(arguments["brief"], "brief", 8000)
+		if err != nil {
+			return nil, err
+		}
+		body["brief"] = brief
+	}
+	if held || !emptyToolArgument(arguments["title"]) {
+		title, err := teamCoordinationText(arguments["title"], "title", 120)
+		if err != nil {
+			return nil, err
+		}
+		body["title"] = strings.TrimSpace(title)
+	}
+	return json.Marshal(body)
 }
 
 // teamCoordinationTask carries where this conversation's work stands; whether it is a task at all is the Agent's call.
