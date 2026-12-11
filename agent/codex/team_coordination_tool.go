@@ -65,7 +65,7 @@ var teamCoordinationMethodActions = map[string][]string{
 var teamCoordinationOperationFields = map[string]map[string]bool{
 	"context": {},
 	"handoff": {"sourceMessageId": true, "contextMessageIds": true, "employeeId": true, "executionKind": true, "title": true,
-		"brief": true, "deliverables": true},
+		"brief": true, "deliverables": true, "authorized": true},
 	"status":  {"planId": true},
 	"message": {"planId": true, "sourceMessageId": true, "note": true},
 	"outcome": {"planId": true, "outcomeId": true},
@@ -79,7 +79,7 @@ var teamCoordinationOperationFields = map[string]map[string]bool{
 var teamCoordinationSchemaFields = map[string]bool{
 	"employeeId": true, "planId": true, "executionKind": true, "title": true, "brief": true,
 	"sourceMessageId": true, "contextMessageIds": true, "note": true, "outcomeId": true,
-	"deliverables": true, "verdict": true, "delivered": true, "asks": true, "closing": true,
+	"deliverables": true, "authorized": true, "verdict": true, "delivered": true, "asks": true, "closing": true,
 	"methodAction": true, "methodId": true, "runId": true, "requestId": true, "methodInput": true,
 	"deliverableIndex": true, "taskState": true, "ask": true, "taskGoal": true, "taskNow": true,
 }
@@ -113,7 +113,7 @@ func teamCoordinationHelperFallback(ownComputer bool) string {
 		"context|handoff|status <planId>|message <planId>|outcome <planId> <outcomeId>|review <planId>|report|task|" + methods +
 		"Use it the same way for methods when the tool has no operation=method or its methodAction has no continue. The helper attaches " +
 		"current authority: never read, print or pass tokens or nonces, or hand-write HTTP. handoff takes {sourceMessageId," +
-		"contextMessageIds,employeeId,executionKind,title,brief,deliverables}, message takes {note,sourceMessageId} (either or both), " +
+		"contextMessageIds,employeeId,executionKind,title,brief,deliverables,authorized}, message takes {note,sourceMessageId} (either or both), " +
 		"review takes {verdict,delivered,note}, report takes {sourceMessageId,asks,closing}, task takes {title,state,ask} (state WORKING, NEEDS_YOU or DONE), each as one JSON object on stdin, built with a " +
 		"JSON library or quoted heredoc; never shell-interpolate user text. Exit 0 prints the receipt; otherwise " +
 		"stderr gives the HTTP status, code and reason."
@@ -223,6 +223,11 @@ func teamCoordinationDynamicTool() map[string]any {
 				"deliverables": map[string]any{"type": "array", "maxItems": teamCoordinationMaxDeliverables,
 					"items":       map[string]any{"type": "string"},
 					"description": "handoff: up to 8 things the work hands back, each a short phrase in the user's language."},
+				"authorized": map[string]any{"type": "array", "maxItems": 1,
+					"items": map[string]any{"type": "string", "enum": []string{"publish"}},
+					"description": "handoff: [\"publish\"] only when the user's own request in this conversation asks for this content " +
+						"to be published or scheduled; the employee then publishes it without asking again. Omit otherwise. " +
+						"The receipt's publishAuthorized says whether it was kept."},
 				"verdict": map[string]any{"type": "string", "enum": []string{"accepted", "returned"}},
 				"delivered": map[string]any{"type": "integer", "minimum": 0, "maximum": teamCoordinationMaxDeliverables,
 					"description": "review: how many of the deliverables named at handoff are usable."},
@@ -383,6 +388,7 @@ type teamCoordinationHandoff struct {
 	Title             string   `json:"title"`
 	Brief             string   `json:"brief"`
 	Deliverables      []string `json:"deliverables,omitempty"`
+	Authorized        []string `json:"authorized,omitempty"`
 }
 
 // teamCoordinationRequest maps validated arguments onto the helper's command
@@ -500,6 +506,14 @@ func teamCoordinationRequest(arguments map[string]any) (operation string, args [
 	}
 	if handoff.Deliverables, err = teamCoordinationTexts(arguments["deliverables"], "deliverables", teamCoordinationMaxDeliverables, 0, 120); err != nil {
 		return "", nil, nil, err
+	}
+	if handoff.Authorized, err = teamCoordinationTexts(arguments["authorized"], "authorized", 1, 0, 20); err != nil {
+		return "", nil, nil, err
+	}
+	for _, item := range handoff.Authorized {
+		if item != "publish" {
+			return "", nil, nil, fmt.Errorf("authorized accepts only publish")
+		}
 	}
 	stdin, _ = json.Marshal(handoff)
 	return operation, nil, stdin, nil
