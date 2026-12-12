@@ -145,7 +145,7 @@ func teamCoordinationDynamicTool() map[string]any {
 			"user's language; taskGoal says what it is for and taskNow where it stands. Work started from a growth opportunity is a task too. " +
 			"Your plan's steps are the task's progress, so keep them current and complete a step only when its result is really done. " +
 			"Report again with a new taskNow whenever an output is made or changed, the user settles something, it waits on the user " +
-			"(taskState=needs_you with ask) or it is delivered (taskState=done; keep needs_you if the user must still act). " +
+			"(taskState=needs_you with ask; the user sees \"waiting on you\" and the ask next to taskNow, so taskNow then ends at what is done or still running and never mentions waiting, choosing or confirming) or it is delivered (taskState=done; keep needs_you if the user must still act). " +
 			"One task per conversation; later calls update it. " +
 			"If the receipt says the user does not want it tracked, do not record it again. " +
 			"operation=hire puts a card under your reply that lets the user hire a platform employee from context.kinds with hired=false, " +
@@ -227,7 +227,7 @@ func teamCoordinationDynamicTool() map[string]any {
 				"taskState":       map[string]any{"type": "string", "enum": []string{"working", "needs_you", "done"}, "description": "task: where the work stands; working when omitted."},
 				"ask":             text("task with taskState=needs_you: the one thing only the user can do or decide, up to 300 characters."),
 				"taskGoal":        text("task: what the work is for, the result the user wants, one sentence up to 200 characters; kept when omitted."),
-				"taskNow":         text("task: where the work stands, one sentence up to 300 characters; on done, what was delivered and anything left for the user; on needs_you, only what is ready or done so far: the wait and the question are shown from taskState and ask right beside it, so do not say them again here; kept when omitted."),
+				"taskNow":         text("task: where the work stands, one sentence up to 300 characters; on done, what was delivered and anything left for the user; on needs_you, only what is ready, done or still running, with no clause about waiting for the user or what they must choose or confirm: taskState and ask already show that right beside it; kept when omitted."),
 				"brief":           text("Complete task brief in the conversation language"),
 				"sourceMessageId": text("handoff and message: the user source message id. report: the user request the work serves."),
 				"note": text("message: your own words to the employee about this work, up to 4000 characters. " +

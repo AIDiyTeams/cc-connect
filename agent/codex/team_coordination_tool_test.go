@@ -667,7 +667,10 @@ func TestTeamCoordinationMethodInputSendsDocumentsWholeByDefault(t *testing.T) {
 func TestTeamCoordinationTaskNowDoesNotRepeatTheAskWhenWaiting(t *testing.T) {
 	input := teamCoordinationDynamicTool()["inputSchema"].(map[string]any)
 	now := input["properties"].(map[string]any)["taskNow"].(map[string]any)["description"].(string)
-	if !strings.Contains(now, "on needs_you, only what is ready or done so far") || !strings.Contains(now, "do not say them again here") {
+	if !strings.Contains(now, "on needs_you, only what is ready, done or still running, with no clause about waiting for the user") {
 		t.Fatalf("taskNow description lets the waiting line repeat the ask: %q", now)
+	}
+	if description := teamCoordinationDynamicTool()["description"].(string); !strings.Contains(description, "never mentions waiting, choosing or confirming") {
+		t.Fatalf("task guidance lets taskNow repeat the wait")
 	}
 }
