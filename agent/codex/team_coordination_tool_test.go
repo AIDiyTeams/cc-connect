@@ -651,3 +651,13 @@ func TestTeamCoordinationMethodInputSendsDocumentsWholeByDefault(t *testing.T) {
 		t.Fatalf("methodInput.keyPointsOnly is not the user's summary-only choice: %v", only)
 	}
 }
+
+// The task page shows taskNow, the waiting state and ask side by side. On 12-12 a waiting task read "...等待确认招聘" on
+// one line and "是否招聘...？" on the next: the same thing twice. taskNow on needs_you carries only what is ready so far.
+func TestTeamCoordinationTaskNowDoesNotRepeatTheAskWhenWaiting(t *testing.T) {
+	input := teamCoordinationDynamicTool()["inputSchema"].(map[string]any)
+	now := input["properties"].(map[string]any)["taskNow"].(map[string]any)["description"].(string)
+	if !strings.Contains(now, "on needs_you, only what is ready or done so far") || !strings.Contains(now, "do not say them again here") {
+		t.Fatalf("taskNow description lets the waiting line repeat the ask: %q", now)
+	}
+}

@@ -215,7 +215,7 @@ func teamCoordinationDynamicTool() map[string]any {
 				"taskState":       map[string]any{"type": "string", "enum": []string{"working", "needs_you", "done"}, "description": "task: where the work stands; working when omitted."},
 				"ask":             text("task with taskState=needs_you: the one thing only the user can do or decide, up to 300 characters."),
 				"taskGoal":        text("task: what the work is for, the result the user wants, one sentence up to 200 characters; kept when omitted."),
-				"taskNow":         text("task: where the work stands, one sentence up to 300 characters; on done, what was delivered and anything left for the user; kept when omitted."),
+				"taskNow":         text("task: where the work stands, one sentence up to 300 characters; on done, what was delivered and anything left for the user; on needs_you, only what is ready or done so far: the wait and the question are shown from taskState and ask right beside it, so do not say them again here; kept when omitted."),
 				"brief":           text("Complete task brief in the conversation language"),
 				"sourceMessageId": text("handoff and message: the user source message id. report: the user request the work serves."),
 				"note": text("message: your own words to the employee about this work, up to 4000 characters. " +
