@@ -141,7 +141,8 @@ func teamCoordinationDynamicTool() map[string]any {
 			"through is large even in one long reply; parts are parts of the result, not your own tool calls or plan steps. " +
 			"Arranging Tomako itself (a data dashboard, a routine, a connection, a setting) is not a task: it sits in its " +
 			"own place in the product. A single deliverable (one image, one post, one draft, one lookup) is not a task, nor are " +
-			"questions, chat or quick answers; when unsure, do not record. Do not ask whether to record it: carry on with the work " +
+			"questions, chat or quick answers; when unsure, do not record. Waiting on the user never makes something a task: " +
+			"ask in the reply and keep needs_you for work that already is one. Do not ask whether to record it: carry on with the work " +
 			"and say in one short sentence that you recorded it as a task. The title names the action and the business result, in the " +
 			"user's language; taskGoal says what it is for and taskNow where it stands. Work started from a growth opportunity is a task too. " +
 			"Your plan's steps are the task's progress, so keep them current and complete a step only when its result is really done. " +
