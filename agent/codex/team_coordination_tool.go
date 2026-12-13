@@ -138,11 +138,12 @@ func teamCoordinationDynamicTool() map[string]any {
 			"(delivered) and note (required when returned). operation=report puts, for the user request the work serves (sourceMessageId), " +
 			"the decisions only the user can make (asks) and the closing sentence on the team card. " +
 			"operation=task keeps this conversation as a task the user follows from their task list and from a card under your reply. " +
-			"Record it (title, taskState=working) only for business work with a result to reach that is also large: several stages " +
-			"to deliver, or several further steps the user will certainly want. Stages are parts of the result, not your own tool calls " +
-			"or plan steps. Arranging Tomako itself (a data dashboard, a routine, a connection, a setting) is not a task: it sits in its " +
-			"own place in the product. A request delivered in one go (one image, one post, one draft, one lookup) is not a task, nor are " +
-			"questions, chat or quick answers; when unsure, do not record, and when it depends on what you find, look first. Do not ask whether to record it: carry on with the work " +
+			"Record it (title, taskState=working) only for business work with a result to reach that is also large: the result has several " +
+			"parts the user would follow, or several further steps the user will certainly want. Several named deliverables or a set to work " +
+			"through is large even in one long reply; parts are parts of the result, not your own tool calls or plan steps. " +
+			"Arranging Tomako itself (a data dashboard, a routine, a connection, a setting) is not a task: it sits in its " +
+			"own place in the product. A single deliverable (one image, one post, one draft, one lookup) is not a task, nor are " +
+			"questions, chat or quick answers; when unsure, do not record. Do not ask whether to record it: carry on with the work " +
 			"and say in one short sentence that you recorded it as a task. The title names the action and the business result, in the " +
 			"user's language; taskGoal says what it is for and taskNow where it stands. Work started from a growth opportunity is a task too. " +
 			"Your plan's steps are the task's progress, so keep them current and complete a step only when its result is really done. " +
