@@ -140,7 +140,9 @@ func teamCoordinationDynamicTool() map[string]any {
 			"operation=task keeps this conversation as a task the user follows from their task list and from a card under your reply. " +
 			"Record it (title, taskState=working) only for large work: it takes many steps to deliver, or delivering it clearly leads on " +
 			"to several further steps the user will certainly want. A request delivered in one go (one image, one post, one draft, one " +
-			"lookup) is not a task, nor are questions, chat or quick answers; when unsure, do not record. Do not ask whether to record it: carry on with the work " +
+			"lookup) is not a task, nor are questions, chat or quick answers, nor is setting up or changing something the user then " +
+			"reads or uses in its own place in the product (a data dashboard, a scheduled routine, a connection, a preference); " +
+			"when unsure, do not record, and when the size depends on what you find, look first. Do not ask whether to record it: carry on with the work " +
 			"and say in one short sentence that you recorded it as a task. The title names the action and the business result, in the " +
 			"user's language; taskGoal says what it is for and taskNow where it stands. Work started from a growth opportunity is a task too. " +
 			"Your plan's steps are the task's progress, so keep them current and complete a step only when its result is really done. " +
