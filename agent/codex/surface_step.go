@@ -242,8 +242,6 @@ func browserStepAction(action string) string {
 	switch action {
 	case "click-coordinate":
 		return "click"
-	case "tabs":
-		return "tab"
 	}
 	return strings.ReplaceAll(action, "-", "_")
 }
@@ -340,7 +338,7 @@ func (t *surfaceStepTracker) pathForLocked(args map[string]any) string {
 
 // pathDecidedLocked tells whether pathForLocked knows the browser rather than falling back to the cloud.
 func (t *surfaceStepTracker) pathDecidedLocked(args map[string]any) bool {
-	if t.browserPath != "" || args["action"] == "tabs" {
+	if t.browserPath != "" {
 		return true
 	}
 	if path, _ := args["path"].(string); (path == browserPathChrome || path == browserPathCloud) && args["action"] == "open" {
@@ -377,7 +375,8 @@ func (t *surfaceStepTracker) resetTurn() {
 
 func (s *appServerSession) browserSurfaceStepLocked(args map[string]any) *surfaceStep {
 	action, _ := args["action"].(string)
-	if action == "" || action == "status" {
+	// Asking for the browser's state or its tab list touches no page, so it is not a step.
+	if action == "" || action == "status" || action == "tabs" {
 		return nil
 	}
 	action = browserStepAction(action)
