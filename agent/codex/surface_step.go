@@ -50,7 +50,7 @@ var (
 	chromeTurnEndWait = 3 * time.Second
 	chromeShotTimeout = 15 * time.Second
 	// A browser step waits this long at most for the previous step's picture, then goes ahead without it.
-	chromeCaptureQueueWait = 4 * time.Second
+	chromeCaptureQueueWait = 2 * time.Second
 
 	stepActionPattern     = regexp.MustCompile(`^[a-z_]{1,32}$`)
 	stepSurfaceKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,80}$`)
@@ -379,7 +379,12 @@ func (s *appServerSession) browserSurfaceStepLocked(args map[string]any) *surfac
 		return nil
 	}
 	surface := surfaceForBrowserPath(s.surfaceSteps.pathForLocked(args))
-	return &surfaceStep{Title: cleanStepTitle(args["title"]), Action: action, Surface: surface, SurfaceKey: surface}
+	title := cleanStepTitle(args["title"])
+	if title == "" {
+		// open always names its task, in words meant for the person.
+		title = cleanStepTitle(args["taskName"])
+	}
+	return &surfaceStep{Title: title, Action: action, Surface: surface, SurfaceKey: surface}
 }
 
 // surfaceStepStarted caches a step's start fields and returns its running receipt.
