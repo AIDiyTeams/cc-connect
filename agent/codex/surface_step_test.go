@@ -395,3 +395,14 @@ func TestAnOpenWithoutATitleIsNamedByItsTask(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+func TestAnOpenWithOnlyATitleNamesItsTaskByIt(t *testing.T) {
+	raw, err := browserToolInput(map[string]any{"action": "open", "url": "https://clickup.com/pricing", "title": "打开定价页"})
+	if err != nil || !strings.Contains(string(raw), `"taskName":"打开定价页"`) || strings.Contains(string(raw), `"title"`) {
+		t.Fatalf("got %s, %v", raw, err)
+	}
+	raw, _ = browserToolInput(map[string]any{"action": "open", "taskName": "竞品调研", "title": "打开定价页"})
+	if !strings.Contains(string(raw), `"taskName":"竞品调研"`) {
+		t.Fatalf("got %s", raw)
+	}
+}
