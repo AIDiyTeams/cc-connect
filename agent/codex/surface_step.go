@@ -41,16 +41,16 @@ const (
 	stepSurfaceNameLimit     = 60
 	stepShotMaxSide          = 1280
 	stepShotQuality          = 70
-	browserTitleDescription  = "Short user-facing description of what this step is doing, in the user's language. A few words in present-progressive form, such as '正在填写注册表单' or 'Comparing prices'. Not the tool name."
+	browserTitleDescription  = "Required. What this step is for, in the user's language, shown to the user as it runs. Name the actual thing on the page and why you are at it, such as '查看 Stripe 测试交易的付款方式' or 'Compare the Team plan prices'. Not the operation alone ('正在点击页面', 'Click') and not the tool name."
 )
 
 var (
-	// chromeRunEndWait caps how long the turn's completion waits for the last
+	// chromeTurnEndWait caps how long the turn's completion waits for the last
 	// Chrome screenshot; chromeShotTimeout bounds one capture helper run.
-	chromeRunEndWait  = 3 * time.Second
+	chromeTurnEndWait = 3 * time.Second
 	chromeShotTimeout = 15 * time.Second
-	// A browser step waits this long at most for a capture still holding the page.
-	chromeCaptureQueueWait = 10 * time.Second
+	// A browser step waits this long at most for the previous step's picture, then goes ahead without it.
+	chromeCaptureQueueWait = 4 * time.Second
 
 	stepActionPattern     = regexp.MustCompile(`^[a-z_]{1,32}$`)
 	stepSurfaceKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,80}$`)
@@ -246,10 +246,9 @@ func browserStepAction(action string) string {
 	return strings.ReplaceAll(action, "-", "_")
 }
 
-// chromeRunShotAction says whether a page is worth one screenshot after a run
-// ending with this step: not after the page was closed or handed to the person
+// chromeShotAction says whether the page is worth a screenshot after this step: not after the page was closed or handed to the person
 // (they may be typing something private), and not twice after a screenshot.
-func chromeRunShotAction(action string) bool {
+func chromeShotAction(action string) bool {
 	switch action {
 	case "close", "control", "screenshot", "tab", "status":
 		return false
@@ -291,11 +290,8 @@ type browserStepResult struct {
 }
 
 type surfaceStepState struct {
-	step      surfaceStep
-	chrome    bool
-	returned  bool
-	capturing bool
-	lateShot  string
+	step     surfaceStep
+	returned bool // a returned Chrome step stays until its picture is in
 }
 
 type chromeCapture struct {
@@ -304,14 +300,13 @@ type chromeCapture struct {
 }
 
 // surfaceStepTracker caches each step's start fields until it returns, the
-// conversation's browser path, the current run of Chrome steps and its capture.
+// conversation's browser path and the Chrome picture being taken.
 type surfaceStepTracker struct {
 	mu          sync.Mutex
 	steps       map[string]*surfaceStepState
 	results     map[string]browserStepResult
 	appKeys     map[string][2]string // lowercased app argument -> bundle id, display name
 	browserPath string
-	runLast     string // item id of the last Chrome step of the running run
 	capture     *chromeCapture
 	gen         uint64
 }
@@ -370,7 +365,7 @@ func (t *surfaceStepTracker) storeResult(id string, result browserStepResult) {
 func (t *surfaceStepTracker) resetTurn() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.steps, t.results, t.runLast = nil, nil, ""
+	t.steps, t.results = nil, nil
 }
 
 func (s *appServerSession) browserSurfaceStepLocked(args map[string]any) *surfaceStep {
@@ -388,14 +383,13 @@ func (s *appServerSession) browserSurfaceStepLocked(args map[string]any) *surfac
 }
 
 // surfaceStepStarted caches a step's start fields and returns its running receipt.
-// A tool item that is not a Chrome step ends the current run of Chrome steps.
 func (s *appServerSession) surfaceStepStarted(itemType, itemID string, item map[string]any) *core.PublicActivity {
 	tool, _ := item["tool"].(string)
 	args, _ := item["arguments"].(map[string]any)
 	t := &s.surfaceSteps
 	t.mu.Lock()
 	var step *surfaceStep
-	neutral, silent := false, false
+	silent := false
 	switch itemType {
 	case "mcpToolCall":
 		server, _ := item["server"].(string)
@@ -408,30 +402,18 @@ func (s *appServerSession) surfaceStepStarted(itemType, itemID string, item map[
 	case "dynamicToolCall":
 		if tool == browserToolName {
 			step = s.browserSurfaceStepLocked(args)
-			neutral = step == nil
 			// Before the conversation's first step has said which browser served it, the browser is unknown:
 			// the card appears when that step returns rather than naming a guess while it runs.
 			silent = step != nil && !t.pathDecidedLocked(args)
 		}
 	}
-	chrome := step != nil && step.Surface == "chrome"
-	ended := ""
-	if !chrome && !neutral && t.runLast != "" {
-		ended, t.runLast = t.runLast, ""
-	}
 	if step != nil && itemID != "" {
 		if t.steps == nil {
 			t.steps = map[string]*surfaceStepState{}
 		}
-		t.steps[itemID] = &surfaceStepState{step: *step, chrome: chrome}
-		if chrome {
-			t.runLast = itemID
-		}
+		t.steps[itemID] = &surfaceStepState{step: *step}
 	}
 	t.mu.Unlock()
-	if ended != "" {
-		s.beginChromeRunCapture(ended)
-	}
 	if step == nil || silent {
 		return nil
 	}
@@ -504,18 +486,9 @@ func (s *appServerSession) surfaceStepCompleted(itemType, itemID string, item ma
 			t.browserPath = browserPathCloud
 		}
 	}
-	if step.Shot == "" && state.lateShot != "" {
-		step.Shot = state.lateShot
-	}
-	chrome := step.Surface == "chrome"
-	if chrome && !state.chrome && t.runLast == "" {
-		t.runLast = itemID
-	}
-	if !chrome && t.runLast == itemID {
-		t.runLast = ""
-	}
-	state.step, state.chrome, state.returned = step, chrome, true
-	if t.runLast != itemID && !state.capturing {
+	state.step, state.returned = step, true
+	// Only a Chrome step that worked waits here for its picture.
+	if step.Surface != "chrome" || !hasResult || step.Shot != "" || !chromeShotAction(step.Action) {
 		delete(t.steps, itemID)
 	}
 	return step.activity("returned")
@@ -542,21 +515,23 @@ func (s *appServerSession) stepShotsDir() string {
 	return dir
 }
 
-// beginChromeRunCapture takes one screenshot of the person's Chrome after a run of
-// steps ended, in the background, and attaches it to the run's last step.
-func (s *appServerSession) beginChromeRunCapture(id string) {
+// captureChromeStep takes a screenshot of the person's Chrome right after a step
+// returned, in the background, and attaches it to that step.
+func (s *appServerSession) captureChromeStep(id string) {
 	dir := s.stepShotsDir()
 	t := &s.surfaceSteps
 	t.mu.Lock()
 	state := t.steps[id]
-	if dir == "" || state == nil || !chromeRunShotAction(state.step.Action) || state.step.Shot != "" || state.lateShot != "" {
-		if state != nil && state.returned && !state.capturing {
-			delete(t.steps, id)
-		}
+	if state == nil || !state.returned {
 		t.mu.Unlock()
 		return
 	}
-	state.capturing = true
+	// Steps answered together share one page; the picture already being taken covers it.
+	if dir == "" || t.capture != nil {
+		delete(t.steps, id)
+		t.mu.Unlock()
+		return
+	}
 	parent := s.ctx
 	if parent == nil {
 		parent = context.Background()
@@ -573,11 +548,11 @@ func (s *appServerSession) beginChromeRunCapture(id string) {
 		if err != nil && ctx.Err() == nil {
 			slog.Debug("codex appserver: chrome step screenshot skipped", "error", err)
 		}
-		s.finishChromeRunCapture(capture, id, gen, shot)
+		s.finishChromeCapture(capture, id, gen, shot)
 	}()
 }
 
-func (s *appServerSession) finishChromeRunCapture(capture *chromeCapture, id string, gen uint64, shot string) {
+func (s *appServerSession) finishChromeCapture(capture *chromeCapture, id string, gen uint64, shot string) {
 	t := &s.surfaceSteps
 	t.mu.Lock()
 	if t.capture == capture {
@@ -588,38 +563,25 @@ func (s *appServerSession) finishChromeRunCapture(capture *chromeCapture, id str
 		t.mu.Unlock()
 		return
 	}
-	state.capturing = false
-	if shot == "" || !state.returned {
-		state.lateShot = shot
-		if state.returned {
-			delete(t.steps, id)
-		}
-		t.mu.Unlock()
-		return
-	}
 	delete(t.steps, id)
 	step := state.step
 	step.Shot = shot
 	t.mu.Unlock()
+	if shot == "" {
+		return
+	}
 	s.emit(core.Event{Type: core.EventToolResult, TraceID: id, ToolName: browserToolName, PublicActivity: step.activity("returned")})
 }
 
-// endChromeRunForTurn runs before the turn's completion is reported: a run still
-// open gets its screenshot within chromeRunEndWait, or none. Late results are dropped.
-func (s *appServerSession) endChromeRunForTurn(capture bool) {
+// endChromeCaptureForTurn runs before the turn's completion is reported: the last
+// picture gets chromeTurnEndWait to land, or none. Late results are dropped.
+func (s *appServerSession) endChromeCaptureForTurn(wait bool) {
 	t := &s.surfaceSteps
-	t.mu.Lock()
-	ended := t.runLast
-	t.runLast = ""
-	t.mu.Unlock()
-	if capture && ended != "" {
-		s.beginChromeRunCapture(ended)
-	}
 	t.mu.Lock()
 	pending := t.capture
 	t.mu.Unlock()
-	if pending != nil && capture {
-		timer := time.NewTimer(chromeRunEndWait)
+	if pending != nil && wait {
+		timer := time.NewTimer(chromeTurnEndWait)
 		select {
 		case <-pending.done:
 		case <-timer.C:
