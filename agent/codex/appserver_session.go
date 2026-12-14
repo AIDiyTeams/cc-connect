@@ -3282,7 +3282,7 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			}
 			// The last Chrome page's screenshot belongs to this turn: taken (bounded)
 			// before its completion is reported, skipped when the person stopped it.
-			s.endChromeRunForTurn(notif.Turn.Status != "interrupted")
+			s.endChromeCaptureForTurn(notif.Turn.Status != "interrupted")
 			var turnErr error
 			switch {
 			case notif.Turn.Error != nil && strings.TrimSpace(notif.Turn.Error.Message) != "":
@@ -3645,6 +3645,9 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 			event.PublicActivity = s.surfaceStepCompleted(itemType, itemID, item)
 		}
 		s.emit(event)
+		if tool == browserToolName {
+			s.captureChromeStep(itemID)
+		}
 	}
 }
 

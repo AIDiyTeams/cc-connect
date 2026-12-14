@@ -243,58 +243,75 @@ func runChromeStep(t *testing.T, s *appServerSession, id string, args map[string
 	if _, running := nextActivity(t, s); running == nil || running.Surface != "chrome" {
 		t.Fatalf("running=%+v", running)
 	}
+	s.surfaceSteps.storeResult(id, browserStepResult{path: browserPathChrome})
 	s.handleItemCompleted(map[string]any{"type": "dynamicToolCall", "id": id, "tool": browserToolName, "status": "completed", "arguments": args, "contentItems": []any{}})
 	if _, returned := nextActivity(t, s); returned == nil || returned.Status != "returned" || returned.Shot != "" {
 		t.Fatalf("returned=%+v", returned)
 	}
 }
 
-func TestChromeRunEndsWithOneScreenshotWhenTheNextToolIsNotChrome(t *testing.T) {
-	dir := t.TempDir()
-	s, calls := chromeShotSession(t, dir)
-	runChromeStep(t, s, "c1", map[string]any{"action": "open", "path": "local-chrome", "taskName": "t", "title": "正在打开"})
-	runChromeStep(t, s, "c2", map[string]any{"action": "fill", "ref": "3", "text": "hi", "title": "正在填写表单"})
-	if _, err := os.Stat(calls); err == nil {
-		t.Fatal("no screenshot while the run continues")
-	}
-	s.handleItemStarted(map[string]any{"type": "commandExecution", "id": "x1", "command": "ls"})
-	var update *core.PublicActivity
-	for update == nil {
-		event, activity := nextActivity(t, s)
-		if event.TraceID == "c2" {
-			update = activity
-		}
-	}
-	want := core.PublicActivity{Kind: "surface_step", Status: "returned", Title: "正在填写表单", Action: "fill", Surface: "chrome", SurfaceKey: "chrome", Shot: update.Shot}
-	if *update != want {
-		t.Fatalf("update=%+v", update)
+// nextChromeShot waits for the picture that follows a returned Chrome step.
+func nextChromeShot(t *testing.T, s *appServerSession, dir, id string) *core.PublicActivity {
+	t.Helper()
+	event, update := nextActivity(t, s)
+	if event.TraceID != id || update == nil || update.Status != "returned" || update.Shot == "" {
+		t.Fatalf("picture of %s: event=%+v activity=%+v", id, event, update)
 	}
 	checkStoredShot(t, dir, update.Shot)
+	return update
+}
+
+func TestEveryChromeStepGetsItsOwnPicture(t *testing.T) {
+	dir := t.TempDir()
+	s, calls := chromeShotSession(t, dir)
+	runChromeStep(t, s, "c1", map[string]any{"action": "open", "path": "local-chrome", "taskName": "t", "title": "打开交易列表"})
+	first := nextChromeShot(t, s, dir, "c1")
+	runChromeStep(t, s, "c2", map[string]any{"action": "fill", "ref": "3", "text": "hi", "title": "填写筛选条件"})
+	second := nextChromeShot(t, s, dir, "c2")
+	want := core.PublicActivity{Kind: "surface_step", Status: "returned", Title: "填写筛选条件", Action: "fill", Surface: "chrome", SurfaceKey: "chrome", Shot: second.Shot}
+	if *second != want || first.Shot == second.Shot {
+		t.Fatalf("first=%+v second=%+v", first, second)
+	}
 	data, _ := os.ReadFile(calls)
-	if strings.Count(string(data), `"action":"screenshot"`) != 1 || strings.Count(string(data), "\n") != 1 {
-		t.Fatalf("one helper screenshot per run, got %q", data)
+	if strings.Count(string(data), `"action":"screenshot"`) != 2 || strings.Count(string(data), "\n") != 2 {
+		t.Fatalf("one helper screenshot per step, got %q", data)
 	}
 }
 
-func TestChromeRunScreenshotLandsBeforeTheTurnEnds(t *testing.T) {
+func TestLastChromePictureLandsBeforeTheTurnEnds(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := chromeShotSession(t, dir)
 	s.surfaceSteps.browserPath = browserPathChrome
 	runChromeStep(t, s, "c1", map[string]any{"action": "click", "ref": "4"})
-	runChromeStep(t, s, "c2", map[string]any{"action": "click", "ref": "5"})
-	s.endChromeRunForTurn(true)
+	s.endChromeCaptureForTurn(true)
 	select {
 	case event := <-s.events:
-		if event.TraceID != "c2" || event.PublicActivity == nil || event.PublicActivity.Shot == "" {
+		if event.TraceID != "c1" || event.PublicActivity == nil || event.PublicActivity.Shot == "" {
 			t.Fatalf("event=%+v", event)
 		}
 		checkStoredShot(t, dir, event.PublicActivity.Shot)
 	default:
-		t.Fatal("the run's screenshot is reported before the turn's completion")
+		t.Fatal("the last picture is reported before the turn's completion")
 	}
 }
 
-func TestChromeRunScreenshotIsSkippedForCloudAgentsAndClosedPages(t *testing.T) {
+func TestAFailedChromeStepHasNoPicture(t *testing.T) {
+	s, calls := chromeShotSession(t, t.TempDir())
+	s.surfaceSteps.browserPath = browserPathChrome
+	item := map[string]any{"type": "dynamicToolCall", "id": "c1", "tool": browserToolName, "arguments": map[string]any{"action": "click", "ref": "4"}}
+	s.handleItemStarted(item)
+	item["status"] = "failed"
+	s.handleItemCompleted(item)
+	s.endChromeCaptureForTurn(true)
+	if _, err := os.Stat(calls); err == nil {
+		t.Fatal("a step that did not run leaves nothing new to picture")
+	}
+	if len(s.surfaceSteps.steps) != 0 {
+		t.Fatalf("steps=%+v", s.surfaceSteps.steps)
+	}
+}
+
+func TestChromePictureIsSkippedForCloudAgentsAndClosedPages(t *testing.T) {
 	for name, setup := range map[string]struct {
 		dir    bool
 		action string
@@ -307,7 +324,7 @@ func TestChromeRunScreenshotIsSkippedForCloudAgentsAndClosedPages(t *testing.T) 
 			s, calls := chromeShotSession(t, dir)
 			s.surfaceSteps.browserPath = browserPathChrome
 			runChromeStep(t, s, "c1", map[string]any{"action": setup.action})
-			s.endChromeRunForTurn(true)
+			s.endChromeCaptureForTurn(true)
 			select {
 			case event := <-s.events:
 				t.Fatalf("unexpected %+v", event)
