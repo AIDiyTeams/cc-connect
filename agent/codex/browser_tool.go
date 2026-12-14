@@ -144,6 +144,12 @@ func browserToolInput(arguments map[string]any) ([]byte, error) {
 		}
 		clean[key] = value
 	}
+	// An open names its task; the step's title does when the Agent gave only that.
+	if name, _ := clean["taskName"].(string); action == "open" && strings.TrimSpace(name) == "" {
+		if title := cleanStepTitle(arguments["title"]); title != "" {
+			clean["taskName"] = title
+		}
+	}
 	return json.Marshal(clean)
 }
 
