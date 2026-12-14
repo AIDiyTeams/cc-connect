@@ -352,3 +352,21 @@ func TestFirstBrowserStepWaitsToNameItsBrowser(t *testing.T) {
 		t.Fatalf("running=%+v", running)
 	}
 }
+
+func TestListingTabsIsNotAStep(t *testing.T) {
+	s := &appServerSession{}
+	for _, args := range []map[string]any{{"action": "tabs"}, {"action": "tabs", "path": "cloud"}, {"action": "status"}} {
+		item := map[string]any{"tool": browserToolName, "arguments": args, "status": "completed"}
+		if got := s.surfaceStepStarted("dynamicToolCall", "c1", item); got != nil {
+			t.Fatalf("%v started a card: %+v", args, got)
+		}
+		if got := s.surfaceStepCompleted("dynamicToolCall", "c1", item); got != nil {
+			t.Fatalf("%v finished a card: %+v", args, got)
+		}
+	}
+	// Switching to a cloud tab does change the page.
+	s.surfaceSteps.browserPath = browserPathCloud
+	if got := s.surfaceStepStarted("dynamicToolCall", "c2", map[string]any{"tool": browserToolName, "arguments": map[string]any{"action": "tab", "tab": "t1"}}); got == nil || got.Action != "tab" {
+		t.Fatalf("switching tabs should be a step: %+v", got)
+	}
+}
