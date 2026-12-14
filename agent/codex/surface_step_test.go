@@ -387,3 +387,11 @@ func TestListingTabsIsNotAStep(t *testing.T) {
 		t.Fatalf("switching tabs should be a step: %+v", got)
 	}
 }
+
+func TestAnOpenWithoutATitleIsNamedByItsTask(t *testing.T) {
+	s := &appServerSession{}
+	got := s.surfaceStepStarted("dynamicToolCall", "c1", map[string]any{"tool": browserToolName, "arguments": map[string]any{"action": "open", "path": "local-chrome", "taskName": "查看 ClickUp 定价页"}})
+	if got == nil || got.Title != "查看 ClickUp 定价页" {
+		t.Fatalf("got %+v", got)
+	}
+}
