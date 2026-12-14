@@ -286,15 +286,16 @@ func TestClaudePlanOwnSignInLeavesClaudeHomeUnset(t *testing.T) {
 
 func TestClaudePlanPermissionMode(t *testing.T) {
 	cases := []struct {
-		approval, sandbox, want string
+		approval, sandbox, reviewer, want string
 	}{
-		{"never", "danger-full-access", "bypassPermissions"},
-		{"never", "workspace-write", "auto"},
-		{"on-request", "workspace-write", "default"},
-		{"", "", ""},
+		{"never", "danger-full-access", "user", "bypassPermissions"},
+		{"never", "workspace-write", "user", "auto"},
+		{"on-request", "workspace-write", "auto_review", "auto"},
+		{"on-request", "read-only", "user", "default"},
+		{"", "", "", ""},
 	}
 	for _, c := range cases {
-		if got := permissionMode(c.approval, c.sandbox); got != c.want {
+		if got := permissionMode(c.approval, c.sandbox, c.reviewer); got != c.want {
 			t.Errorf("permissionMode(%q, %q) = %q, want %q", c.approval, c.sandbox, got, c.want)
 		}
 	}

@@ -300,13 +300,13 @@ func TestDesktopTurnsFollowThePersonsPermissionMode(t *testing.T) {
 		localMachine: &localMachine{Name: "Mac", PermissionFile: file}}
 
 	cases := []struct {
-		content, approval, sandbox string
+		content, approval, sandbox, reviewer string
 	}{
-		{"", "on-request", "workspaceWrite"}, // missing file: the default, never wider
-		{`{"permissionMode":"read-only"}`, "on-request", "readOnly"},
-		{`{"permissionMode":"full-access"}`, "never", "dangerFullAccess"},
-		{`{"permissionMode":"root"}`, "on-request", "workspaceWrite"},
-		{`not json`, "on-request", "workspaceWrite"},
+		{"", "on-request", "workspaceWrite", "auto_review"}, // missing file: the default, never wider
+		{`{"permissionMode":"read-only"}`, "on-request", "readOnly", "user"},
+		{`{"permissionMode":"full-access"}`, "never", "dangerFullAccess", "user"},
+		{`{"permissionMode":"root"}`, "on-request", "workspaceWrite", "auto_review"},
+		{`not json`, "on-request", "workspaceWrite", "auto_review"},
 	}
 	for _, c := range cases {
 		_ = os.Remove(file)
@@ -319,6 +319,11 @@ func TestDesktopTurnsFollowThePersonsPermissionMode(t *testing.T) {
 		sandbox, _ := params["sandboxPolicy"].(map[string]any)
 		if params["approvalPolicy"] != c.approval || sandbox["type"] != c.sandbox {
 			t.Fatalf("%q -> %v / %v", c.content, params["approvalPolicy"], sandbox)
+		}
+		// Only the default mode hands routine steps to the automatic review; a turn
+		// always names its reviewer, or the previous turn's choice would stay.
+		if thread := s.threadRequestParams(); params["approvalsReviewer"] != c.reviewer || thread["approvalsReviewer"] != c.reviewer {
+			t.Fatalf("%q reviewer -> turn %v, thread %v", c.content, params["approvalsReviewer"], thread["approvalsReviewer"])
 		}
 		if c.sandbox == "workspaceWrite" {
 			roots, _ := sandbox["writableRoots"].([]string)
@@ -335,8 +340,8 @@ func TestDesktopTurnsFollowThePersonsPermissionMode(t *testing.T) {
 	}
 	// A cloud session (no machine) keeps its configured policy.
 	cloud := &appServerSession{workDir: state, mode: "workspace"}
-	if _, ok := cloud.turnStartParams("t", nil)["sandboxPolicy"]; ok {
-		t.Fatal("a cloud session must not get a desktop sandbox")
+	if params := cloud.turnStartParams("t", nil); params["sandboxPolicy"] != nil || params["approvalsReviewer"] != nil {
+		t.Fatal("a cloud session must not get a desktop sandbox or reviewer")
 	}
 }
 

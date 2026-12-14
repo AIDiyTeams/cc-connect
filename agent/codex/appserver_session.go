@@ -871,8 +871,10 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 		params["approvalPolicy"] = "never"
 	} else if s.localMachine != nil {
 		// The thread starts under the person's current mode; each turn re-applies it.
-		approval, sandbox := localTurnPolicy(s.localMachine.permissionModeFor(s.chatSessionID()), nil)
+		mode := s.localMachine.permissionModeFor(s.chatSessionID())
+		approval, sandbox := localTurnPolicy(mode, nil)
 		params["approvalPolicy"] = approval
+		params["approvalsReviewer"] = localApprovalsReviewer(mode)
 		params["sandbox"] = map[string]string{"readOnly": "read-only", "dangerFullAccess": "danger-full-access"}[sandbox["type"].(string)]
 		if params["sandbox"] == "" {
 			params["sandbox"] = "workspace-write"
@@ -1096,8 +1098,10 @@ func (s *appServerSession) turnStartParams(threadID string, input []map[string]a
 		params["approvalPolicy"] = "never"
 	} else if s.localMachine != nil {
 		// A desktop turn runs under the mode the person chose on this computer.
-		approval, sandbox := localTurnPolicy(s.localMachine.permissionModeFor(s.chatSessionID()), s.localWritableRoots())
+		mode := s.localMachine.permissionModeFor(s.chatSessionID())
+		approval, sandbox := localTurnPolicy(mode, s.localWritableRoots())
 		params["approvalPolicy"] = approval
+		params["approvalsReviewer"] = localApprovalsReviewer(mode)
 		params["sandboxPolicy"] = sandbox
 	} else if approval, _ := appServerModeSettings(s.mode); approval != "" {
 		params["approvalPolicy"] = approval

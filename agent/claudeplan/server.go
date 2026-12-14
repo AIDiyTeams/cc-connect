@@ -415,7 +415,7 @@ func (s *server) launch(resume bool, params map[string]any) (string, error) {
 		}
 	}
 	s.tools = parseTools(params["dynamicTools"])
-	s.mode = permissionMode(params["approvalPolicy"], params["sandbox"])
+	s.mode = permissionMode(params["approvalPolicy"], params["sandbox"], params["approvalsReviewer"])
 	instructions, _ := params["developerInstructions"].(string)
 	if base, _ := params["baseInstructions"].(string); strings.TrimSpace(base) != "" {
 		instructions = strings.TrimSpace(base + "\n\n" + instructions)
@@ -612,7 +612,7 @@ func (s *server) startTurn(params map[string]any) (string, error) {
 	notes := s.pendingNotes
 	s.pendingNotes = nil
 	thread := s.thread
-	mode := permissionMode(params["approvalPolicy"], sandboxType(params["sandboxPolicy"]))
+	mode := permissionMode(params["approvalPolicy"], sandboxType(params["sandboxPolicy"]), params["approvalsReviewer"])
 	modeChanged := mode != "" && mode != s.mode
 	if modeChanged {
 		s.mode = mode
@@ -725,8 +725,9 @@ func imageBlock(path string) (map[string]any, bool) {
 
 // permissionMode maps the thread's Codex approval policy and sandbox to
 // claude's permission mode: "never" asks nobody (full access only when the
-// sandbox is off, else claude's own auto mode); anything else asks the person.
-func permissionMode(approval any, sandbox any) string {
+// sandbox is off, else claude's own auto mode); an automatic reviewer is that same
+// auto mode; anything else asks the person.
+func permissionMode(approval, sandbox, reviewer any) string {
 	policy, _ := approval.(string)
 	box, _ := sandbox.(string)
 	switch policy {
@@ -736,6 +737,9 @@ func permissionMode(approval any, sandbox any) string {
 		if box == "danger-full-access" || box == "dangerFullAccess" {
 			return "bypassPermissions"
 		}
+		return "auto"
+	}
+	if reviewer == "auto_review" {
 		return "auto"
 	}
 	return "default"
