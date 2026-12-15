@@ -50,7 +50,8 @@ var (
 	chromeTurnEndWait = 3 * time.Second
 	chromeShotTimeout = 15 * time.Second
 	// A browser step waits this long at most for the previous step's picture, then goes ahead without it.
-	chromeCaptureQueueWait = 2 * time.Second
+	// The browser serves one request at a time, so giving up sooner saves no time and only loses the picture.
+	chromeCaptureQueueWait = 8 * time.Second
 
 	stepActionPattern     = regexp.MustCompile(`^[a-z_]{1,32}$`)
 	stepSurfaceKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,80}$`)
@@ -637,11 +638,23 @@ func (s *appServerSession) takeChromeShot(ctx context.Context, dir string) (stri
 	if result.ImagePath == "" {
 		return "", errors.New("the helper returned no screenshot")
 	}
+	// The helper writes each screenshot into its own temporary folder; this one is
+	// for the step card only, so it goes once copied (every Chrome step takes one).
+	defer removeHelperShot(result.ImagePath)
 	id, err := saveStepShot(dir, result.ImagePath)
 	if err != nil {
 		return "", err
 	}
 	return "local:" + id, nil
+}
+
+// removeHelperShot deletes a screenshot the browser helper wrote, and its folder
+// when that is the helper's own temporary one (tomako-browser-*).
+func removeHelperShot(path string) {
+	_ = os.Remove(path)
+	if dir := filepath.Dir(path); strings.HasPrefix(filepath.Base(dir), "tomako-browser-") {
+		_ = os.Remove(dir)
+	}
 }
 
 // saveStepShot copies a PNG or JPEG screenshot into the local store as a JPEG
