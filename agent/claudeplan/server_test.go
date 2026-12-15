@@ -284,6 +284,22 @@ func TestClaudePlanOwnSignInLeavesClaudeHomeUnset(t *testing.T) {
 	}
 }
 
+func TestClaudePlanSandboxOnlyWhenAutoModeDecidesAlone(t *testing.T) {
+	for mode, want := range map[string]bool{"auto": true, "default": false, "bypassPermissions": false} {
+		box := sandboxSettings(mode, nil)["sandbox"].(map[string]any)
+		if box["enabled"] != want || box["autoAllowBashIfSandboxed"] != true {
+			t.Errorf("sandboxSettings(%q) = %v", mode, box)
+		}
+	}
+	roots := writableRoots(map[string]any{"type": "workspaceWrite", "writableRoots": []any{"/Users/a/Project", ""}})
+	got := sandboxJSON("auto", roots)
+	for _, want := range []string{`"allowWrite":["/tmp","/private/tmp","/Users/a/Project"]`, `"allowLocalBinding":true`, `"enabled":true`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("sandbox settings %s lack %s", got, want)
+		}
+	}
+}
+
 func TestClaudePlanPermissionMode(t *testing.T) {
 	cases := []struct {
 		approval, sandbox, reviewer, want string

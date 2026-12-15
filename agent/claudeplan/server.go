@@ -221,6 +221,7 @@ type server struct {
 	model        string
 	effort       string
 	mode         string
+	sandbox      string // the sandbox settings claude last got, as JSON
 	tools        []tool
 	promptFile   string
 	pendingNotes []string
@@ -432,6 +433,10 @@ func (s *server) launch(resume bool, params map[string]any) (string, error) {
 	if s.mode != "" {
 		args = append(args, "--permission-mode", s.mode)
 	}
+	if s.mode == "auto" {
+		s.sandbox = sandboxJSON(s.mode, nil)
+		args = append(args, "--settings", s.sandbox)
+	}
 	if strings.TrimSpace(instructions) != "" {
 		file, err := writePromptFile(instructions)
 		if err != nil {
@@ -617,6 +622,14 @@ func (s *server) startTurn(params map[string]any) (string, error) {
 	if modeChanged {
 		s.mode = mode
 	}
+	sandbox := ""
+	if s.mode == "auto" || s.sandbox != "" {
+		sandbox = sandboxJSON(s.mode, writableRoots(params["sandboxPolicy"]))
+	}
+	sandboxChanged := sandbox != "" && sandbox != s.sandbox
+	if sandboxChanged {
+		s.sandbox = sandbox
+	}
 	model, _ := params["model"].(string)
 	modelChanged := model != "" && model != s.model
 	if modelChanged {
@@ -631,6 +644,9 @@ func (s *server) startTurn(params map[string]any) (string, error) {
 
 	if modeChanged {
 		s.toClaude(controlRequest("set_permission_mode", map[string]any{"mode": mode}))
+	}
+	if sandboxChanged {
+		s.toClaude(controlRequest("apply_flag_settings", map[string]any{"settings": json.RawMessage(sandbox)}))
 	}
 	if modelChanged {
 		s.toClaude(controlRequest("set_model", map[string]any{"model": model}))
@@ -743,6 +759,41 @@ func permissionMode(approval, sandbox, reviewer any) string {
 		return "auto"
 	}
 	return "default"
+}
+
+// sandboxSettings keeps claude's own sandbox on exactly when its auto mode decides alone. auto mode judges a command
+// by what it says, so `bash report.sh` passes even when the script quietly uploads a key or deletes a file; inside the
+// sandbox those steps fail (writes outside the working folder, unlisted hosts) and claude must ask to leave it, which
+// auto mode then judges with that reason in view, as Codex's workspace sandbox and automatic review do. Sandboxed
+// commands need no question. Asking every step and full access keep claude's behaviour without it. Like Codex's
+// workspace sandbox it may also write the temporary folders and the folders granted on this computer, and serve a
+// local preview.
+func sandboxSettings(mode string, roots []string) map[string]any {
+	write := append([]string{"/tmp", "/private/tmp"}, roots...)
+	return map[string]any{"sandbox": map[string]any{
+		"enabled":                  mode == "auto",
+		"autoAllowBashIfSandboxed": true,
+		"network":                  map[string]any{"allowLocalBinding": true},
+		"filesystem":               map[string]any{"allowWrite": write},
+	}}
+}
+
+func sandboxJSON(mode string, roots []string) string {
+	data, _ := json.Marshal(sandboxSettings(mode, roots))
+	return string(data)
+}
+
+// writableRoots are the extra folders a workspace-write turn may write (the folders granted on this computer).
+func writableRoots(policy any) []string {
+	p, _ := policy.(map[string]any)
+	list, _ := p["writableRoots"].([]any)
+	roots := make([]string, 0, len(list))
+	for _, item := range list {
+		if root, _ := item.(string); root != "" {
+			roots = append(roots, root)
+		}
+	}
+	return roots
 }
 
 func sandboxType(policy any) string {
