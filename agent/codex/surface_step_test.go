@@ -223,11 +223,15 @@ func chromeShotSession(t *testing.T, shotsDir string) (*appServerSession, string
 	image := filepath.Join(t.TempDir(), "page.png")
 	writeTestPNG(t, image, 2560, 1600)
 	calls := filepath.Join(t.TempDir(), "calls")
-	helper := `import {appendFileSync} from 'node:fs';
+	// Like the real helper, every screenshot is a new file in its own temporary folder.
+	helper := `import {appendFileSync, copyFileSync, mkdtempSync} from 'node:fs';
+import {join, dirname} from 'node:path';
 let stdin = '';
 for await (const chunk of process.stdin) stdin += chunk;
 appendFileSync(` + "`" + calls + "`" + `, stdin + '\n');
-console.log(JSON.stringify({ok: true, text: 'shot', image: {path: ` + "`" + image + "`" + `, mime: 'image/png'}}));`
+const shot = join(mkdtempSync(join(dirname(` + "`" + image + "`" + `), 'tomako-browser-')), 'page.png');
+copyFileSync(` + "`" + image + "`" + `, shot);
+console.log(JSON.stringify({ok: true, text: 'shot', image: {path: shot, mime: 'image/png'}}));`
 	s := browserToolSession(t, helper, browserRuntime())
 	s.events = make(chan core.Event, 16)
 	if shotsDir != "" {
@@ -268,6 +272,9 @@ func TestEveryChromeStepGetsItsOwnPicture(t *testing.T) {
 	first := nextChromeShot(t, s, dir, "c1")
 	runChromeStep(t, s, "c2", map[string]any{"action": "fill", "ref": "3", "text": "hi", "title": "填写筛选条件"})
 	second := nextChromeShot(t, s, dir, "c2")
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(dir), "*", "tomako-browser-*")); len(left) != 0 {
+		t.Fatalf("the helper's temporary screenshots are removed once copied: %v", left)
+	}
 	want := core.PublicActivity{Kind: "surface_step", Status: "returned", Title: "填写筛选条件", Action: "fill", Surface: "chrome", SurfaceKey: "chrome", Shot: second.Shot}
 	if *second != want || first.Shot == second.Shot {
 		t.Fatalf("first=%+v second=%+v", first, second)
