@@ -61,6 +61,8 @@ type BridgeServer struct {
 	// declared turn_resume: its turns keep running and their results are held
 	// for its return, under the capabilities it declared. Guarded by mu.
 	departed map[string]*bridgeAdapter
+	// received remembers the turns this process received (bridge_redelivery.go).
+	received *receivedTurns
 }
 
 type bridgeEngineRef struct {
@@ -252,6 +254,9 @@ type bridgeMessage struct {
 	Files      []bridgeFileData  `json:"files,omitempty"`
 	Audio      *bridgeAudioData  `json:"audio,omitempty"`
 	Runtime    SessionRuntime    `json:"runtime,omitempty"`
+	// Redelivery marks a turn sent again after its first delivery went
+	// unconfirmed; see turnRedeliveryDedupeCapability.
+	Redelivery bool `json:"redelivery,omitempty"`
 }
 
 type bridgeCardAction struct {
@@ -345,6 +350,7 @@ func newBridgeServer(port int, token, path string, corsOrigins []string, insecur
 		outbox:                   newBridgeOutbox(),
 		handBack:                 newTurnHandBack(),
 		departed:                 make(map[string]*bridgeAdapter),
+		received:                 newReceivedTurns(),
 	}
 }
 
@@ -1755,7 +1761,8 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 		// tomako_team_coordination tool, so Portal may name it in the prompt.
 		// execution_profile_v1: an unattended runtime gets no tool that waits on a person.
 		"runtime_capabilities": []string{"interaction_text_v1", "turn_steer_v1", "authority_rotation_v1", "output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1",
-			"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1", turnResumeRuntimeCapability},
+			"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1", turnResumeRuntimeCapability,
+			turnRedeliveryDedupeCapability},
 		"instance_id": bs.instanceID,
 	}); err != nil {
 		slog.Debug("bridge: write register ack failed", "error", err)
@@ -1929,6 +1936,10 @@ func (a *bridgeAdapter) handleMessage(raw json.RawMessage) {
 
 	if m.SessionKey == "" || m.UserID == "" {
 		slog.Debug("bridge: message missing required fields", "platform", a.platform)
+		return
+	}
+	if a.server.received.repeated(a.platform, m.ReplyCtx, m.Redelivery) {
+		slog.Warn("bridge: repeated delivery of a received turn dropped", "platform", a.platform, "reply_ctx", m.ReplyCtx)
 		return
 	}
 	if err := ValidateIsolationKey(m.Runtime.IsolationKey); err != nil {
