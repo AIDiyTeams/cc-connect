@@ -6509,7 +6509,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			fullResponse := event.Content
 			machine, machineChannel := p.(MachineReplyChannel)
-			terminalAnswer := machineChannel && machine.IsMachineReplyChannel(replyCtx) && strings.TrimSpace(fullResponse) != ""
+			machineReply := machineChannel && machine.IsMachineReplyChannel(replyCtx)
+			terminalAnswer := machineReply && strings.TrimSpace(fullResponse) != ""
 			// When tool progress is hidden, segmentStart stays 0 and textParts
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
@@ -6520,6 +6521,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			} else if fullResponse == "" && len(textParts) > 0 {
 				fullResponse = strings.Join(textParts, "")
 			}
+			// Codex emits the answer as EventText followed by an empty EventResult.
+			// Keep the distinction for rendering, but check for a real body after
+			// assembly and before the empty-response fallback.
+			machineBody := machineReply && strings.TrimSpace(fullResponse) != ""
 			// A clean EventResult with no text and no tool activity is not a
 			// successful turn. Codex can emit this shape after an upstream model
 			// provider rejects every retry (for example, insufficient balance).
@@ -6684,6 +6689,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Unlock()
 
 			replyStart := time.Now()
+			sentAnswer := false
 
 			// --- StreamingCard path ---
 			if streamCard != nil && !streamCard.Failed() {
@@ -6796,6 +6802,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError) {
 							return
 						}
+						sentAnswer = strings.TrimSpace(unsent) != ""
 					}
 				}
 			} else if suppressDuplicate {
@@ -6808,12 +6815,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				slog.Debug("EventResult: suppressed duplicate side-channel text", "response_len", len(fullResponse))
 			} else if sp.finish(fullResponse, statusFooter) {
+				sentAnswer = true
 				slog.Debug("EventResult: finalized via stream preview", "response_len", len(fullResponse), "footer_len", len(statusFooter))
 			} else {
 				slog.Debug("EventResult: sending via p.Send (preview inactive or failed)", "response_len", len(fullResponse), "footer_len", len(statusFooter))
 				if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError) {
 					return
 				}
+				sentAnswer = true
 			}
 
 			if elapsed := time.Since(replyStart); elapsed >= slowPlatformSend {
@@ -6871,7 +6880,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Check for queued messages — if present, continue the event loop
 			// for the next turn instead of returning.
 			state.mu.Lock()
-			if terminalAnswer {
+			if machineBody && sentAnswer && !isSilent {
 				state.deliveredMessageID = msgID
 			}
 			droppedStale := 0

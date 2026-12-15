@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 )
@@ -53,6 +55,84 @@ func TestCompletedWorker_ReleasesProcessAfterDeliveryWithoutResettingConversatio
 		} else if live == nil || worker.closed.Load() != 0 {
 			t.Error("a reusable worker was closed")
 		}
+	}
+}
+
+// Codex sends the final answer in EventText and uses EventResult only as the end marker.
+type streamedBriefWorker struct {
+	*completedWorker
+}
+
+func (s *streamedBriefWorker) Send(string, []ImageAttachment, []FileAttachment) error {
+	s.sendOnce.Do(func() {
+		if s.result != "" {
+			s.events <- Event{Type: EventText, Content: s.result, ResponseSource: "native_final"}
+		}
+		s.events <- Event{Type: EventResult, Done: true}
+	})
+	return nil
+}
+
+type checkedReplyPlatform struct {
+	*stubMachineChannelPlatform
+	fail bool
+}
+
+func (p *checkedReplyPlatform) Reply(ctx context.Context, rc any, body string) error {
+	if p.fail {
+		return errors.New("reply transport failed")
+	}
+	return p.stubMachineChannelPlatform.Reply(ctx, rc, body)
+}
+
+func (p *checkedReplyPlatform) Send(ctx context.Context, rc any, body string) error {
+	return p.Reply(ctx, rc, body)
+}
+
+func TestCompletedWorker_CodexTextFollowedByEndMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name, body    string
+		fail, release bool
+	}{
+		{"delivered", `{"tomako_daily_brief":{"items":[]}}`, false, true},
+		{"transport failure", "not delivered", true, false},
+		{"empty result", "", false, false},
+		{"blank output", "  ", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &checkedReplyPlatform{stubMachineChannelPlatform: &stubMachineChannelPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}, fail: tc.fail}
+			worker := &streamedBriefWorker{&completedWorker{resultAgentSession: newResultAgentSession(tc.body), release: true}}
+			a := &resultAgent{session: worker}
+			e := NewEngine("test", a, []Platform{p}, "", LangEnglish)
+			t.Cleanup(func() { e.Stop() })
+			key := "machine:brief"
+			msg := &Message{Platform: p.Name(), SessionKey: key, MessageID: "cmsg-brief", ReplyCtx: "job", Content: "read"}
+			logical := e.sessions.GetOrCreateActive(key)
+			launch := e.tryLockSessionWithQueueState(logical, key, p, msg.ReplyCtx, msg.MessageID)
+			if launch == nil {
+				t.Fatal("launch blocked")
+			}
+			e.processInteractiveTurn(p, msg, logical, a, e.sessions, key, "", key, launch)
+			if logical.Busy() || e.sessions.GetOrCreateActive(key) != logical {
+				t.Fatal("logical session or foreground lock lost")
+			}
+			p.mu.Lock()
+			sent := len(p.replies) == 1 && p.replies[0] == tc.body
+			p.mu.Unlock()
+			if tc.release && !sent {
+				t.Fatal("buffered answer did not reach the platform")
+			}
+			e.interactiveMu.Lock()
+			state := e.interactiveStates[key]
+			e.interactiveMu.Unlock()
+			if tc.release {
+				if state != nil || worker.closed.Load() != 1 {
+					t.Errorf("successful buffered reply left its worker behind, closes=%d", worker.closed.Load())
+				}
+			} else if worker.closed.Load() != 0 || (state != nil && state.workerRetired) {
+				t.Fatal("failed turn recorded as successful delivery")
+			}
+		})
 	}
 }
 
