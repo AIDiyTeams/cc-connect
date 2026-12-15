@@ -209,7 +209,8 @@ func TestClaudePlanTurnUsesTomakoToolsApprovalsAndFinalAnswer(t *testing.T) {
 		return map[string]any{}
 	})
 
-	if toolCall["tool"] != "tomako_web_search" || toolCall["threadId"] != thread {
+	// The bridge's call carries claude's tool_use id, so the step it shows gets the call's result.
+	if toolCall["tool"] != "tomako_web_search" || toolCall["threadId"] != thread || toolCall["callId"] != "tu1" {
 		t.Fatalf("tool call = %v", toolCall)
 	}
 	if approval["command"] != "ls" {

@@ -232,6 +232,7 @@ type server struct {
 	heldText     *heldMessage
 	msgSeq       int
 	toolItems    map[string]map[string]any // tool_use id → started item
+	calledTools  map[string]bool           // tool_use ids already handed to the bridge
 	usage        tokenUsage
 }
 
@@ -246,7 +247,7 @@ type tokenUsage struct {
 }
 
 func newServer(opts options, out io.Writer) *server {
-	return &server{opts: opts, out: out, waiting: map[int64]chan json.RawMessage{}, toolItems: map[string]map[string]any{}, model: opts.model, effort: opts.effort}
+	return &server{opts: opts, out: out, waiting: map[int64]chan json.RawMessage{}, toolItems: map[string]map[string]any{}, calledTools: map[string]bool{}, model: opts.model, effort: opts.effort}
 }
 
 // ── client side (the bridge, speaking app-server JSON-RPC) ──────────────────
