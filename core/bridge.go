@@ -1760,9 +1760,10 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 		// team_coordination_tool_v1: a runtime cmo_api gives the Agent the typed
 		// tomako_team_coordination tool, so Portal may name it in the prompt.
 		// execution_profile_v1: an unattended runtime gets no tool that waits on a person.
-		"runtime_capabilities": []string{"interaction_text_v1", "turn_steer_v1", "authority_rotation_v1", "output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1",
+		// platform_doc:<name>: the shared platform documents this runtime can read.
+		"runtime_capabilities": append([]string{"interaction_text_v1", "turn_steer_v1", "authority_rotation_v1", "output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1",
 			"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1", turnResumeRuntimeCapability,
-			turnRedeliveryDedupeCapability},
+			turnRedeliveryDedupeCapability}, platformDocCapabilities()...),
 		"instance_id": bs.instanceID,
 	}); err != nil {
 		slog.Debug("bridge: write register ack failed", "error", err)
