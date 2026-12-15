@@ -656,6 +656,13 @@ type CapabilityTokenRotator interface {
 	RotateCapabilityTokens(runtime SessionRuntime) error
 }
 
+// ReplyScopedSession opts a worker into release after a successful terminal
+// reply on a machine channel. This is a pure decision on the trusted runtime.
+// It must not block. Session identity, history and delivery receipts survive.
+type ReplyScopedSession interface {
+	ReleaseAfterReply(runtime SessionRuntime) bool
+}
+
 // NativeOutputSchemaSession opts into enforcing Runtime.OutputSchema in the
 // model runtime, rather than treating the schema as instructions in the prompt.
 type NativeOutputSchemaSession interface {

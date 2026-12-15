@@ -377,6 +377,8 @@ type interactiveState struct {
 	platform               Platform
 	replyCtx               any
 	currentMessageID       string
+	deliveredMessageID     string // terminal machine reply sent for this turn, protected by mu
+	workerRetired          bool   // the old queue was detached on normal completion, not a timeout
 	workspaceDir           string
 	agent                  Agent
 	mu                     sync.Mutex
@@ -576,6 +578,10 @@ func (s *interactiveState) isStopped() bool {
 func (s *interactiveState) markStopped() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.markStoppedLocked()
+}
+
+func (s *interactiveState) markStoppedLocked() {
 	if s.stopped {
 		return
 	}
@@ -3169,6 +3175,11 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			}
 			return
 		}
+		// A single-use worker can retire between the busy check and queue
+		// admission. Its logical session is ready for a fresh worker.
+		if e.waitForStoppedTurnLock(session, interactiveKey, stoppedTurnLockWait) {
+			goto sessionLocked
+		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
 		return
 	}
@@ -3293,6 +3304,10 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 	// EventResult that never arrives. Instead, the event loop sends the
 	// message after the current turn's EventResult is received.
 	state.mu.Lock()
+	if state.workerRetired {
+		state.mu.Unlock()
+		return false
+	}
 	if e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
 		snap := userMessageWatermarkSnapshotLocked(state)
 		state.mu.Unlock()
@@ -4284,6 +4299,7 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 	state.platform = p
 	state.replyCtx = msg.ReplyCtx
 	state.currentMessageID = msg.MessageID
+	state.deliveredMessageID = ""
 	state.turnBudgetSeconds = msg.Runtime.TurnBudgetSeconds
 	state.mediaDeliveryMode = msg.Runtime.MediaDeliveryMode
 	state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
@@ -4407,6 +4423,12 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
 	stopTyping = nil // ownership transferred; prevent defer from double-stopping
+
+	// The queue and foreground lock still belong to this turn.
+	if e.releaseCompletedWorker(interactiveKey, session, state, msg) {
+		unlocked = true
+		return
+	}
 
 	// Guard against a narrow race: a message may have been queued between
 	// processInteractiveEvents observing an empty queue and returning here
@@ -6849,6 +6871,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Check for queued messages — if present, continue the event loop
 			// for the next turn instead of returning.
 			state.mu.Lock()
+			if terminalAnswer {
+				state.deliveredMessageID = msgID
+			}
 			droppedStale := 0
 			for len(state.pendingMessages) > 0 && e.isStaleUserMessageLocked(state, state.pendingMessages[0].userMessageTimeMs) {
 				state.pendingMessages = state.pendingMessages[1:]
