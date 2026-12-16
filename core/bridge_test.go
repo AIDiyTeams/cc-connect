@@ -2079,3 +2079,44 @@ func TestBridge_BrandRejectionNamesOnlyCorrelatedMissingFields(t *testing.T) {
 		}
 	}
 }
+
+func TestBridge_BrandLimitsAreScopedTypedAndActionable(t *testing.T) {
+	for _, tc := range []struct {
+		stage, status, limit, hint string
+	}{
+		{"core", "rejected", `{"field":"core.categories","maximum":4,"actual":5}`, "core.categories has 5 distinct items, maximum 4"},
+		{"core", "rejected", `{"field":"core.oneLiner","maximum":500,"actual":501}`, "core.oneLiner has 501 characters, maximum 500"},
+		{"core", "rejected", `{"field":"core.targetMarkets[]","maximum":80,"actual":81}`, "core.targetMarkets[] has 81 characters, maximum 80"},
+		{"core", "rejected", `{"field":"core.categories private data","maximum":4,"actual":5}`, ""},
+		{"core", "rejected", `{"field":"core.keyFeatures","maximum":4,"actual":5}`, ""},
+		{"core", "rejected", `{"field":"core.categories","maximum":4,"actual":4}`, ""},
+		{"core", "rejected", `{"field":"core.categories","maximum":-4,"actual":5}`, ""},
+		{"core", "rejected", `{"field":"core.categories","maximum":"private data","actual":5}`, ""},
+		{"core", "rejected", `"private data"`, ""},
+		{"competitors", "rejected", `{"field":"core.categories","maximum":4,"actual":5}`, ""},
+		{"core", "persisted", `{"field":"core.categories","maximum":4,"actual":5}`, ""},
+		{"core", "unknown", `{"field":"core.categories","maximum":4,"actual":5}`, ""},
+	} {
+		req := &bridgeResultRequest{replyCtx: "task", stage: tc.stage, ack: make(chan error, 1)}
+		a := &bridgeAdapter{resultRequests: map[string]*bridgeResultRequest{"r": req}}
+		reply := map[string]any{"ref_id": "r", "reply_ctx": "another", "stage": tc.stage, "status": tc.status, "field_limit": json.RawMessage(tc.limit), "detail": "private data"}
+		raw, _ := json.Marshal(reply)
+		a.handleStructuredResultAck(raw)
+		if len(req.ack) != 0 {
+			t.Fatal("cross-task receipt accepted")
+		}
+		reply["reply_ctx"] = "task"
+		raw, _ = json.Marshal(reply)
+		a.handleStructuredResultAck(raw)
+		if len(req.ack) != 1 {
+			t.Fatal("missing acknowledgement")
+		}
+		err := <-req.ack
+		msg := fmt.Sprint(err)
+		if (err == nil) != (tc.status == "persisted") || strings.Contains(msg, "private data") ||
+			(tc.hint == "" && strings.Contains(msg, "maximum")) ||
+			(tc.hint != "" && (!strings.Contains(msg, tc.hint) || !strings.Contains(msg, "complete profile once"))) {
+			t.Errorf("%s %s: %s", tc.stage, tc.status, msg)
+		}
+	}
+}
