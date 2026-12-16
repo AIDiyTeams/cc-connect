@@ -85,3 +85,39 @@ func TestNonBlockingAnswerWithoutARunningTurnIsNotPending(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// The control plane answers by session key and interaction id, usually without the project. A card that did not
+// pause the turn must still be found there: otherwise the answer was refused as not pending while the turn ran,
+// and the app started a second turn on the same reply, whose output was then dropped once the first one ended.
+func TestBridge_NonBlockingAnswerReachesTheRunningTurnWithoutProject(t *testing.T) {
+	bs, wsURL := startTestBridge(t, "")
+	platform := bs.NewPlatform("detached-proj")
+	agent := &steeringAgentSession{}
+	engine := NewEngine("detached-proj", &stubAgent{}, []Platform{platform}, "", LangEnglish)
+	bs.RegisterEngine("detached-proj", engine, platform)
+
+	sessionKey := "bridge:room-detached:user-1"
+	state := &interactiveState{agentSession: agent}
+	engine.interactiveMu.Lock()
+	engine.interactiveStates["workspace-a:"+sessionKey] = state
+	engine.interactiveMu.Unlock()
+	shown := &interactionCapturingPlatform{}
+	engine.showDetachedInteraction(shown, nil, state, browserHelpEvent())
+
+	conn := dialWS(t, wsURL, nil)
+	register(t, conn, "bridge", []string{"text", "interactions", "interaction_status"})
+	mustWriteJSON(t, conn, map[string]any{
+		"type":           "respond_interaction",
+		"session_key":    sessionKey,
+		"reply_ctx":      "cmsg-detached-1",
+		"interaction_id": shown.requests[0].InteractionID,
+		"answers":        map[string][]string{"browser_help": {"browser_help-done"}},
+	})
+	msg := readMsg(t, conn)
+	if msg["type"] != "interaction_response_status" || msg["state"] != "accepted" {
+		t.Fatalf("status = %v", msg)
+	}
+	if len(agent.steered) != 1 {
+		t.Fatalf("the answer must be steered into the running turn, steered=%d", len(agent.steered))
+	}
+}

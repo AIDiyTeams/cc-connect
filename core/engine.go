@@ -3963,9 +3963,13 @@ func (e *Engine) lookupPendingInteraction(sessionKey, interactionID string) (*in
 	return nil, nil
 }
 
+// hasPendingInteraction includes cards that did not pause their turn: their answer is steered into it.
 func (e *Engine) hasPendingInteraction(sessionKey, interactionID string) bool {
-	_, pending := e.lookupPendingInteraction(sessionKey, interactionID)
-	return pending != nil
+	if _, pending := e.lookupPendingInteraction(sessionKey, interactionID); pending != nil {
+		return true
+	}
+	_, detached := e.lookupDetachedInteraction(sessionKey, interactionID)
+	return detached != nil
 }
 
 const interactionSkippedAnswer = "__tomako_skipped__"
