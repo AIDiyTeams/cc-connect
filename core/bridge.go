@@ -2318,12 +2318,30 @@ func (a *bridgeAdapter) handlePreviewAck(raw json.RawMessage) {
 	}
 }
 
+// Only accept indexed schema paths from the typed rejection. Never forward
+// arbitrary tool content, channel names, or backend exception messages.
+var brandPersonaField = regexp.MustCompile(`^audienceSegments\[[0-3]\]\.(name|description|role|task|value|trigger|alternative|concern|painPoints|channels|signals|evidence|channelDetails)$`)
+
+func brandRejectedFields(raw json.RawMessage) string {
+	var fields []string
+	if len(raw) > 3000 || json.Unmarshal(raw, &fields) != nil || len(fields) == 0 || len(fields) > 52 {
+		return ""
+	}
+	for _, f := range fields {
+		if !brandPersonaField.MatchString(f) {
+			return ""
+		}
+	}
+	return strings.Join(fields, ", ")
+}
+
 func (a *bridgeAdapter) handleStructuredResultAck(raw json.RawMessage) {
 	var ack struct {
-		RefID    string `json:"ref_id"`
-		ReplyCtx string `json:"reply_ctx"`
-		Stage    string `json:"stage"`
-		Status   string `json:"status"`
+		RefID         string          `json:"ref_id"`
+		ReplyCtx      string          `json:"reply_ctx"`
+		Stage         string          `json:"stage"`
+		Status        string          `json:"status"`
+		MissingFields json.RawMessage `json:"missing_fields"`
 	}
 	if json.Unmarshal(raw, &ack) != nil {
 		return
@@ -2337,6 +2355,12 @@ func (a *bridgeAdapter) handleStructuredResultAck(raw json.RawMessage) {
 	delete(a.resultRequests, ack.RefID)
 	a.resultMu.Unlock()
 	if ack.Status != "persisted" {
+		if ack.Stage == "core" && ack.Status == "rejected" {
+			if fields := brandRejectedFields(ack.MissingFields); fields != "" {
+				request.ack <- fmt.Errorf("bridge: core not persisted. Missing or incomplete fields: %s. Correct the complete profile once with collected evidence only. State specific gaps without inventing facts or recrawling", fields)
+				return
+			}
+		}
 		request.ack <- fmt.Errorf("bridge: backend rejected structured result persistence")
 		return
 	}

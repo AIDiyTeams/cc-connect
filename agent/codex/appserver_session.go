@@ -2391,8 +2391,15 @@ func brandAnalysisDynamicTools() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"stage":  map[string]any{"type": "string", "enum": []string{"core", "competitors"}},
-					"result": map[string]any{"type": "object"},
+					"stage": map[string]any{"type": "string", "enum": []string{"core", "competitors"}},
+					"result": map[string]any{
+						"type":        "object",
+						"description": "For core, send each keyFeatures item as a string, never an object. Keep pricing as a single string if evidenced. Include the concern text for each audienceSegments item.",
+						"properties": map[string]any{
+							"keyFeatures": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"pricing":     map[string]any{"type": "string"},
+						},
+					},
 				},
 				"required":             []string{"stage", "result"},
 				"additionalProperties": false,
@@ -2556,7 +2563,7 @@ func normalizeCoreBrandAnalysis(result map[string]any) (map[string]any, error) {
 	// demanding three here failed small sites whose evidence honestly shows fewer.
 	features := distinctTexts(result["keyFeatures"])
 	if len(features) == 0 {
-		return nil, fmt.Errorf("core.keyFeatures requires at least 1 evidenced feature")
+		return nil, fmt.Errorf("core.keyFeatures requires a nonempty array of strings. Rewrite each evidenced feature as one string, not an object. Keep all supported details and submit the complete core once without recrawling.")
 	}
 	clean["keyFeatures"] = stringsToAny(features)
 	if categories := distinctTexts(result["categories"]); len(categories) > 0 {
