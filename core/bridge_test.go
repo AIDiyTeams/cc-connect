@@ -2042,3 +2042,40 @@ func TestBridge_RotateAuthorityReachesTheRunningTurnOfThatReply(t *testing.T) {
 		t.Fatal("rotation did not reach the running turn")
 	}
 }
+
+func TestBridge_BrandRejectionNamesOnlyCorrelatedMissingFields(t *testing.T) {
+	for _, tc := range []struct {
+		stage, status string
+		fields        any
+		wantHint      bool
+	}{
+		{"core", "rejected", []string{"audienceSegments[0].concern", "audienceSegments[2].channelDetails"}, true},
+		{"core", "rejected", []string{"audienceSegments[0].concern", "private input"}, false},
+		{"core", "rejected", []string{"audienceSegments[1].channelDetails[private input]"}, false},
+		{"core", "rejected", map[string]any{"detail": "private input"}, false},
+		{"core", "rejected", nil, false},
+		{"core", "persisted", []string{"audienceSegments[0].concern"}, false},
+		{"competitors", "rejected", []string{"audienceSegments[0].concern"}, false},
+		{"core", "unknown", []string{"audienceSegments[0].concern"}, false},
+	} {
+		result := &bridgeResultRequest{replyCtx: "task", stage: tc.stage, ack: make(chan error, 1)}
+		adapter := &bridgeAdapter{resultRequests: map[string]*bridgeResultRequest{"ref": result}}
+		reply := map[string]any{"ref_id": "ref", "stage": tc.stage, "status": tc.status, "reply_ctx": "wrong", "missing_fields": tc.fields, "detail": "private input"}
+		wrong, _ := json.Marshal(reply)
+		adapter.handleStructuredResultAck(wrong)
+		if len(result.ack) > 0 {
+			t.Fatal("other task accepted")
+		}
+		reply["reply_ctx"] = "task"
+		raw, _ := json.Marshal(reply)
+		adapter.handleStructuredResultAck(raw)
+		if len(result.ack) != 1 {
+			t.Fatal("missing acknowledgement")
+		}
+		err := <-result.ack
+		msg := fmt.Sprint(err)
+		if (err == nil) != (tc.status == "persisted") || strings.Contains(msg, "private input") || strings.Contains(msg, "audienceSegments[0].concern") != tc.wantHint {
+			t.Errorf("%v %v: %s", tc.stage, tc.status, msg)
+		}
+	}
+}
