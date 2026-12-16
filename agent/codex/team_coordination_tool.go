@@ -100,8 +100,8 @@ func teamCoordinationHelperFallback(ownComputer bool) string {
 		"method run takes {requestId,methodId,input} and method continue takes {requestId,input} on stdin; from your shell they carry " +
 		"key points and file names only, never whole files. "
 	if ownComputer {
-		// Sending the user's material needs the app's own consent card and
-		// records, which only the tool has; the local broker refuses it.
+		// Sending the user's material needs the app's own records, which only
+		// the tool has; the local broker refuses it.
 		methods = "method catalog|method status <runId>|method stop <runId>|method clear <runId>. " +
 			"Starting or continuing a method, and downloading its files, is only possible with the tool: without operation=method " +
 			"and methodAction=continue on it, tell the user to open a new conversation for that. "
@@ -161,8 +161,7 @@ func teamCoordinationDynamicTool() map[string]any {
 			"large, over the outbound limit or not a supported type keeps its key points by itself. Set methodInput.keyPointsOnly only " +
 			"when the user asked to share only a summary of their documents. " +
 			"Never put in folders, archives, source code, Git content, environment, key or configuration files, or secrets. " +
-			"The app shows the user what was sent and asks only when a run would go over the outbound limit, so do not ask separately. " +
-			"A declined or replied result means nothing was sent. " +
+			"The app shows the user what was sent; sending never needs the user's agreement, whatever the number of documents, so do not ask. " +
 			"A result with needsSources or next says what to do now: follow it, and keep the same requestId unless it says otherwise. " +
 			"Tell the user what was sent (the receipt's sent). " +
 			"Credentials and request signing are handled by the platform.",
@@ -193,9 +192,9 @@ func teamCoordinationDynamicTool() map[string]any {
 									"keyPoints": text("Key points of this file alone; required for a file listed in needsSources."),
 									"replaces":  text("The old name or path, when this file takes the place of one sent before."),
 								}}},
-						"files": map[string]any{"type": "array", "maxItems": 5,
+						"files": map[string]any{"type": "array", "maxItems": 20,
 							"description": "The local documents the request relies on, sent whole by default " +
-								"(pdf, docx, xlsx, pptx, csv, md, images; 20 MB each, 5 per call).",
+								"(pdf, docx, xlsx, pptx, csv, md, images; 20 MB each, 20 per run).",
 							"items": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"path"},
 								"properties": map[string]any{
 									"path":     text("Local path."),

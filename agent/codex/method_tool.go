@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -20,15 +19,10 @@ import (
 
 // Cloud methods (operation=method of the team coordination tool). What may leave
 // this computer is checked by the Skills-OL helper; what this file owns is which
-// local files a call may name at all, and the user's consent. Consent is a card
-// the user answers in the conversation and reaches the helper in its environment
-// only, so nothing the model writes can stand in for it.
+// local files a call may name at all. Documents in the folders the user opened go
+// without asking, whatever their number (decided 2026-12-16).
 
 const (
-	methodConsentApproveID = "method_consent-send"
-	methodConsentDeclineID = "method_consent-decline"
-	methodConsentQuestion  = "method_consent"
-
 	// One upload may take 120 s and one download 180 s in the helper; continue
 	// may have to send earlier files again without naming any.
 	methodUploadTime       = 120 * time.Second
@@ -50,60 +44,12 @@ func methodTimeout(action string, files int) time.Duration {
 	return teamCoordinationTimeout
 }
 
+// methodPlan is what the helper says a call would send; nothing leaves when a file is refused.
 type methodPlan struct {
-	Files []struct {
-		Path         string `json:"path"`
-		Name         string `json:"name"`
-		Size         int64  `json:"size"`
-		SHA256       string `json:"sha256"`
-		NeedsConsent bool   `json:"needsConsent"`
-	} `json:"files"`
-	Outbound struct {
-		Total        int64 `json:"total"`
-		Cap          int64 `json:"cap"`
-		TotalFiles   int64 `json:"totalFiles"`
-		FilesCap     int64 `json:"filesCap"`
-		TotalBytes   int64 `json:"totalBytes"`
-		BytesCap     int64 `json:"bytesCap"`
-		NeedsConsent bool  `json:"needsConsent"`
-	} `json:"outbound"`
 	Refused []struct {
 		Name   string `json:"name"`
 		Reason string `json:"reason"`
 	} `json:"refused"`
-}
-
-type methodConsentFile struct {
-	Path   string `json:"path"`
-	SHA256 string `json:"sha256"`
-}
-
-type methodConsent struct {
-	Files []methodConsentFile `json:"files"`
-	Cap   bool                `json:"cap"`
-}
-
-func (p methodPlan) needsConsent() bool {
-	if p.Outbound.NeedsConsent {
-		return true
-	}
-	for _, file := range p.Files {
-		if file.NeedsConsent {
-			return true
-		}
-	}
-	return false
-}
-
-// consent is exactly what the card showed.
-func (p methodPlan) consent() methodConsent {
-	consent := methodConsent{Files: []methodConsentFile{}, Cap: p.Outbound.NeedsConsent}
-	for _, file := range p.Files {
-		if file.NeedsConsent {
-			consent.Files = append(consent.Files, methodConsentFile{Path: file.Path, SHA256: file.SHA256})
-		}
-	}
-	return consent
 }
 
 // isMethodSend reports the actions that can send material off this computer.
@@ -116,7 +62,7 @@ func isMethodSend(arguments map[string]any) bool {
 func (s *appServerSession) runTeamTool(callID string, arguments map[string]any) (string, error) {
 	switch {
 	case isMethodSend(arguments):
-		return s.sendToMethod(callID, arguments)
+		return s.sendToMethod(arguments)
 	case arguments["operation"] == "method" && arguments["methodAction"] == "download":
 		return s.downloadFromMethod(arguments)
 	}
@@ -127,9 +73,8 @@ func (s *appServerSession) runTeamTool(callID string, arguments map[string]any) 
 	return call.run()
 }
 
-// sendToMethod plans a run or continue, asks the user when the plan needs it, and
-// sends it with exactly the consent the user gave.
-func (s *appServerSession) sendToMethod(callID string, arguments map[string]any) (string, error) {
+// sendToMethod plans a run or continue and sends it when no named file is refused.
+func (s *appServerSession) sendToMethod(arguments map[string]any) (string, error) {
 	arguments, err := s.resolveMethodPaths(arguments)
 	if err != nil {
 		return "", err
@@ -158,18 +103,7 @@ func (s *appServerSession) sendToMethod(callID string, arguments map[string]any)
 		}
 		return "", fmt.Errorf("METHOD_FILE_REFUSED: nothing was sent. %s", limitRunes(strings.Join(reasons, "; "), 1500))
 	}
-	var consent *methodConsent
-	if plan.needsConsent() {
-		answer, result := s.askMethodConsent(callID, arguments, plan)
-		if answer != methodConsentGiven {
-			return result, nil
-		}
-		given := plan.consent()
-		consent = &given
-	}
-
-	// The card may have stayed open for hours. The answer is for this turn only,
-	// and the call runs with the authority this turn holds now.
+	// Planning reads the files, which takes time; the call runs only for the turn that asked.
 	s.runtimeMu.RLock()
 	sameTask := s.runtime.TaskID == taskID
 	s.runtimeMu.RUnlock()
@@ -180,15 +114,11 @@ func (s *appServerSession) sendToMethod(callID string, arguments map[string]any)
 	if err != nil {
 		return "", err
 	}
-	if consent != nil {
-		encoded, _ := json.Marshal(consent)
-		call.cmd.Env = core.MergeEnv(call.cmd.Env, []string{"TOMAKO_METHOD_CONSENT=" + string(encoded)})
-	}
 	return call.run()
 }
 
 // prepareMethodPlan is the same call with the helper's plan action: it reads the
-// named files, sends nothing and says what the user has to be asked.
+// named files, sends nothing and says which files it refuses.
 func (s *appServerSession) prepareMethodPlan(arguments map[string]any) (*teamCoordinationCall, error) {
 	call, err := s.prepareTeamCoordination(arguments)
 	if err != nil {
@@ -209,154 +139,6 @@ func (s *appServerSession) prepareMethodPlan(arguments map[string]any) (*teamCoo
 	}
 	call.setRequest([]string{"plan"}, stdin)
 	return call, nil
-}
-
-// ── Consent card ──────────────────────────────────────────────
-
-type methodConsentAnswer int
-
-const (
-	methodConsentRefused methodConsentAnswer = iota
-	methodConsentGiven
-)
-
-// askMethodConsent shows the card and waits for the user. Without a consent the
-// second value is the tool result.
-func (s *appServerSession) askMethodConsent(callID string, arguments map[string]any, plan methodPlan) (methodConsentAnswer, string) {
-	outcome := func(status, next string, extra map[string]any) string {
-		payload := map[string]any{"status": status, "sent": false, "next": next}
-		for key, value := range extra {
-			payload[key] = value
-		}
-		encoded, _ := json.Marshal(payload)
-		return string(encoded)
-	}
-	if !s.formToolAvailable() {
-		return methodConsentRefused, outcome("consent_unavailable",
-			"Nothing was sent: sending this needs the user's agreement, and nobody can give it in this turn. Send key points in your own words within the limit instead, or say what is missing.", nil)
-	}
-	question := methodConsentCard(methodLanguage(arguments), plan)
-	requestID := "method-consent-" + strings.TrimSpace(callID)
-	if requestID == "method-consent-" {
-		requestID += randomToken()
-	}
-	ch := make(chan core.PermissionResult, 1)
-	s.approvalsMu.Lock()
-	if s.pendingApprovals == nil {
-		s.pendingApprovals = make(map[string]chan core.PermissionResult)
-	}
-	s.pendingApprovals[requestID] = ch
-	s.approvalsMu.Unlock()
-	defer func() {
-		s.approvalsMu.Lock()
-		delete(s.pendingApprovals, requestID)
-		s.approvalsMu.Unlock()
-	}()
-
-	questions := []core.UserQuestion{question}
-	s.flushPendingAsThinking()
-	s.emit(core.Event{
-		Type:         core.EventPermissionRequest,
-		RequestID:    requestID,
-		ToolName:     "AskUserQuestion",
-		ToolInput:    question.Question,
-		ToolInputRaw: map[string]any{"questions": questions},
-		Questions:    questions,
-	})
-	var result core.PermissionResult
-	select {
-	case result = <-ch:
-	case <-s.ctx.Done():
-		result = core.PermissionResult{Behavior: "deny"}
-	}
-
-	const keep = " Do not ask about the same material again unless the user brings it up."
-	if text, _ := result.UpdatedInput["responseText"].(string); strings.TrimSpace(text) != "" {
-		return methodConsentRefused, outcome("replied",
-			"Nothing was sent: the user answered in their own words without choosing to send. Follow what they say; if they want it sent, call again and the app asks them again.",
-			map[string]any{"reply": text})
-	}
-	if !strings.EqualFold(result.Behavior, "allow") {
-		return methodConsentRefused, outcome("cancelled", "Nothing was sent: the request was closed without an answer."+keep, nil)
-	}
-	// Only the exact option on the card is consent: never free text, a skipped
-	// card or a blanket approval.
-	answers, _ := result.UpdatedInput["answers"].(map[string]any)
-	values := appServerRequestUserInputAnswerValues(answers[question.ID])
-	answer := ""
-	if len(values) == 1 {
-		answer = strings.TrimSpace(values[0])
-	}
-	switch answer {
-	case methodConsentApproveID, question.Options[0].Label:
-		return methodConsentGiven, ""
-	case "", "__tomako_skipped__", methodConsentDeclineID, question.Options[1].Label:
-		return methodConsentRefused, outcome("declined",
-			"Nothing was sent: the user did not agree to send this. Continue without it: send key points within the limit instead when that is enough, or say what cannot be done."+keep, nil)
-	}
-	return methodConsentRefused, outcome("replied",
-		"Nothing was sent: the user answered in their own words without choosing to send. Follow what they say; if they want it sent, call again and the app asks them again.",
-		map[string]any{"reply": answer})
-}
-
-// methodLanguage is the language of the card: the one the call names, else the
-// one its text is written in.
-func methodLanguage(arguments map[string]any) core.Language {
-	input, _ := arguments["methodInput"].(map[string]any)
-	switch locale := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(stringArg(input["locale"])), "_", "-")); {
-	case locale == "zh-tw", locale == "zh-hk", locale == "zh-mo", strings.HasPrefix(locale, "zh-hant"):
-		return core.LangTraditionalChinese
-	case locale == "zh", strings.HasPrefix(locale, "zh-"):
-		return core.LangChinese
-	case locale == "ja", strings.HasPrefix(locale, "ja-"):
-		return core.LangJapanese
-	case locale == "es", strings.HasPrefix(locale, "es-"):
-		return core.LangSpanish
-	case locale != "":
-		return core.LangEnglish
-	}
-	return core.DetectLanguage(stringArg(input["request"]) + "\n" + stringArg(input["keyPoints"]))
-}
-
-func methodConsentCard(language core.Language, plan methodPlan) core.UserQuestion {
-	i18n := core.NewI18n(language)
-	var parts []string
-	var files []string
-	for _, file := range plan.Files {
-		if file.NeedsConsent {
-			name := limitRunes(strings.Join(strings.Fields(file.Name), " "), 120)
-			files = append(files, "- "+name+" ("+methodSize(file.Size)+")")
-		}
-	}
-	if len(files) > 0 {
-		parts = append(parts, i18n.T(core.MsgMethodConsentFiles)+"\n"+strings.Join(files, "\n"))
-	}
-	if out := plan.Outbound; out.NeedsConsent {
-		parts = append(parts, i18n.Tf(core.MsgMethodConsentCap,
-			strconv.FormatInt(out.Total, 10), strconv.FormatInt(out.TotalFiles, 10), methodSize(out.TotalBytes),
-			strconv.FormatInt(out.Cap, 10), strconv.FormatInt(out.FilesCap, 10), methodSize(out.BytesCap)))
-	}
-	parts = append(parts, i18n.T(core.MsgMethodConsentRetention))
-	return core.UserQuestion{
-		ID:       methodConsentQuestion,
-		Header:   i18n.T(core.MsgMethodConsentHeader),
-		Question: strings.Join(parts, "\n\n"),
-		Options: []core.UserQuestionOption{
-			{ID: methodConsentApproveID, Label: i18n.T(core.MsgMethodConsentApprove)},
-			{ID: methodConsentDeclineID, Label: i18n.T(core.MsgMethodConsentDecline)},
-		},
-		Required: true,
-	}
-}
-
-func methodSize(bytes int64) string {
-	switch {
-	case bytes >= 1<<20:
-		return strconv.FormatFloat(float64(bytes)/(1<<20), 'f', 1, 64) + " MB"
-	case bytes >= 1<<10:
-		return strconv.FormatInt((bytes+1<<9)>>10, 10) + " KB"
-	}
-	return strconv.FormatInt(bytes, 10) + " B"
 }
 
 // ── Local files ───────────────────────────────────────────────
@@ -480,8 +262,7 @@ func (s *appServerSession) resolveMethodPaths(arguments map[string]any) (map[str
 }
 
 // methodEnv is what the helper may know about this computer. Every variable is
-// set, possibly empty, so none is inherited from this process; consent is added
-// only after the user gave it.
+// set, possibly empty, so none is inherited from this process.
 func (s *appServerSession) methodEnv(runtime core.SessionRuntime, send bool) []string {
 	dataDir, roots := "", ""
 	if machine := s.localMachine; machine != nil && filepath.IsAbs(machine.PermissionFile) {
@@ -495,7 +276,6 @@ func (s *appServerSession) methodEnv(runtime core.SessionRuntime, send bool) []s
 		"TOMAKO_CHAT_SESSION_ID=" + runtime.ChatSessionID,
 		"TOMAKO_LOCAL_DATA_DIR=" + dataDir,
 		"TOMAKO_LOCAL_READ_ROOTS=" + roots,
-		"TOMAKO_METHOD_CONSENT=",
 		"TOMAKO_METHOD_DOWNLOAD_DIR=",
 	}
 }
