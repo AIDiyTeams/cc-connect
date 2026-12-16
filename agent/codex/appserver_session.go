@@ -289,6 +289,9 @@ type appServerSession struct {
 	localProjectDirs []string
 	// The user's computer when running in the desktop app; nil on cloud hosts.
 	localMachine *localMachine
+	// An unfenced conversation in the desktop app; known from the start, unlike
+	// localMachine, so an eager resume already gets the conversation's scratch.
+	ownComputer bool
 	// surfaceSteps caches browser/app step cards between a tool's start and return.
 	surfaceSteps surfaceStepTracker
 	// Catalog and filesystem exclusions are immutable for a launched process.
@@ -340,6 +343,7 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 		workingMemory:                machine.usesAccountHome(codexHome),
 		subscription:                 len(startupRuntime) > 0 && startupRuntime[0].UsesSubscription(),
 		binary:                       "codex",
+		ownComputer:                  machine != nil && strings.TrimSpace(permissionsProfile) == "",
 	}
 	if s.subscription {
 		claudePlan := startupRuntime[0].SubscriptionHarness == core.SubscriptionHarnessClaude

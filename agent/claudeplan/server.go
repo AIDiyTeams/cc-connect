@@ -221,6 +221,7 @@ type server struct {
 	model        string
 	effort       string
 	mode         string
+	scratch      string // the conversation's own temporary directory, "" without one
 	sandbox      string // the sandbox settings claude last got, as JSON
 	tools        []tool
 	promptFile   string
@@ -412,6 +413,7 @@ func (s *server) launch(resume bool, params map[string]any) (string, error) {
 		s.model = model
 	}
 	if config, _ := params["config"].(map[string]any); config != nil {
+		s.scratch, _ = config["shell_environment_policy.set.TMPDIR"].(string)
 		if effort, _ := config["model_reasoning_effort"].(string); effort != "" {
 			s.effort = effort
 		}
@@ -435,7 +437,7 @@ func (s *server) launch(resume bool, params map[string]any) (string, error) {
 		args = append(args, "--permission-mode", s.mode)
 	}
 	if s.mode == "auto" {
-		s.sandbox = sandboxJSON(s.mode, nil)
+		s.sandbox = sandboxJSON(s.mode, s.scratchRoots())
 		args = append(args, "--settings", s.sandbox)
 	}
 	if strings.TrimSpace(instructions) != "" {
@@ -453,7 +455,7 @@ func (s *server) launch(resume bool, params map[string]any) (string, error) {
 	}
 	cmd := exec.Command(s.opts.claude, args...)
 	cmd.Dir = s.cwd
-	cmd.Env = claudeEnv(os.Environ(), s.opts.own)
+	cmd.Env = withScratch(claudeEnv(os.Environ(), s.opts.own), s.scratch)
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -498,6 +500,29 @@ func claudeEnv(env []string, own bool) []string {
 		out = append(out, "CLAUDE_CONFIG_DIR="+home)
 	}
 	return append(out, "DISABLE_AUTOUPDATER=1")
+}
+
+// scratchRoots are the folders claude's sandbox must let commands write for their temporary files.
+func (s *server) scratchRoots() []string {
+	if !filepath.IsAbs(s.scratch) {
+		return nil
+	}
+	return []string{s.scratch}
+}
+
+// withScratch gives claude and its commands the conversation's own temporary directory, which Codex gets through
+// its shell environment policy. Sandboxed commands get their TMPDIR from CLAUDE_CODE_TMPDIR instead.
+func withScratch(env []string, scratch string) []string {
+	if !filepath.IsAbs(scratch) {
+		return env
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "TMPDIR=") && !strings.HasPrefix(kv, "CLAUDE_CODE_TMPDIR=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "TMPDIR="+scratch, "CLAUDE_CODE_TMPDIR="+scratch)
 }
 
 func (s *server) mcpConfig() string {
@@ -625,7 +650,7 @@ func (s *server) startTurn(params map[string]any) (string, error) {
 	}
 	sandbox := ""
 	if s.mode == "auto" || s.sandbox != "" {
-		sandbox = sandboxJSON(s.mode, writableRoots(params["sandboxPolicy"]))
+		sandbox = sandboxJSON(s.mode, append(s.scratchRoots(), writableRoots(params["sandboxPolicy"])...))
 	}
 	sandboxChanged := sandbox != "" && sandbox != s.sandbox
 	if sandboxChanged {

@@ -285,6 +285,19 @@ func TestClaudePlanOwnSignInLeavesClaudeHomeUnset(t *testing.T) {
 	}
 }
 
+func TestClaudePlanCommandsUseTheConversationsOwnScratch(t *testing.T) {
+	env := withScratch([]string{"PATH=/bin", "TMPDIR=/T/", "CLAUDE_CODE_TMPDIR=/old"}, "/T/tomako/a1")
+	if got := strings.Join(env, " "); got != "PATH=/bin TMPDIR=/T/tomako/a1 CLAUDE_CODE_TMPDIR=/T/tomako/a1" {
+		t.Fatalf("env = %q", got)
+	}
+	if got := withScratch([]string{"TMPDIR=/T/"}, ""); len(got) != 1 || got[0] != "TMPDIR=/T/" {
+		t.Fatalf("without a scratch the environment stays: %v", got)
+	}
+	if box := sandboxJSON("auto", (&server{scratch: "/T/tomako/a1"}).scratchRoots()); !strings.Contains(box, `"/T/tomako/a1"`) {
+		t.Fatalf("the sandbox must let commands write it: %s", box)
+	}
+}
+
 func TestClaudePlanSandboxOnlyWhenAutoModeDecidesAlone(t *testing.T) {
 	for mode, want := range map[string]bool{"auto": true, "default": false, "bypassPermissions": false} {
 		box := sandboxSettings(mode, nil)["sandbox"].(map[string]any)
