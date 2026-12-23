@@ -177,6 +177,7 @@ func (s *server) onToolResults(msg map[string]any) {
 		s.mu.Lock()
 		item := s.toolItems[id]
 		delete(s.toolItems, id)
+		delete(s.calledTools, id)
 		s.mu.Unlock()
 		if item == nil {
 			continue
@@ -257,6 +258,7 @@ func (s *server) onResult(msg map[string]any) {
 		s.mu.Lock()
 		s.turn, s.interrupted, s.limitHit = "", false, false
 		s.toolItems = map[string]map[string]any{}
+		s.calledTools = map[string]bool{}
 		s.mu.Unlock()
 	}()
 	failed, _ := msg["is_error"].(bool)
@@ -353,7 +355,7 @@ func (s *server) mcpMessage(message map[string]any) map[string]any {
 		params, _ := message["params"].(map[string]any)
 		name, _ := params["name"].(string)
 		arguments, _ := params["arguments"].(map[string]any)
-		return result(s.callTool(name, arguments))
+		return result(s.callTool(s.toolUseID(params, name, arguments), name, arguments))
 	}
 	if id == nil {
 		return map[string]any{"jsonrpc": "2.0", "result": map[string]any{}}
@@ -361,13 +363,48 @@ func (s *server) mcpMessage(message map[string]any) map[string]any {
 	return map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32601, "message": "unknown method " + method}}
 }
 
-func (s *server) callTool(name string, arguments map[string]any) map[string]any {
+// toolUseID names the bridge's call after claude's own tool_use, the item the
+// bridge already shows, so the bridge can attach what the call returned to it
+// (a browser step's path and picture), as it does for Codex. claude names it in
+// _meta when it can; otherwise it is the started, still unanswered call of this
+// tool with the same arguments. Without one the call keeps an id of its own.
+func (s *server) toolUseID(params map[string]any, name string, arguments map[string]any) string {
+	if meta, _ := params["_meta"].(map[string]any); meta != nil {
+		if id, _ := meta["claudecode/toolUseId"].(string); id != "" {
+			return id
+		}
+	}
+	want := mustArguments(arguments)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, item := range s.toolItems {
+		if item["type"] != "dynamicToolCall" || item["tool"] != name || s.calledTools[id] {
+			continue
+		}
+		args, _ := item["arguments"].(map[string]any)
+		if mustArguments(args) == want {
+			s.calledTools[id] = true
+			return id
+		}
+	}
+	return newUUID()
+}
+
+func mustArguments(arguments map[string]any) string {
+	if arguments == nil {
+		arguments = map[string]any{}
+	}
+	data, _ := json.Marshal(arguments)
+	return string(data)
+}
+
+func (s *server) callTool(callID, name string, arguments map[string]any) map[string]any {
 	thread, turn := s.current()
 	if arguments == nil {
 		arguments = map[string]any{}
 	}
 	raw, err := s.ask("item/tool/call", map[string]any{"threadId": thread, "turnId": turn,
-		"callId": newUUID(), "tool": name, "arguments": arguments})
+		"callId": callID, "tool": name, "arguments": arguments})
 	if err != nil || raw == nil {
 		return map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "the tool did not answer"}}}
 	}

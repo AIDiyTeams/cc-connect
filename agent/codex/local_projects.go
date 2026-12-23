@@ -255,7 +255,7 @@ func linkUserCodexAssets(codexHome, userCodexHome string) error {
 // Permission modes of a desktop conversation, the same three as Codex.
 const (
 	permissionReadOnly   = "read-only"   // reads freely; every change or command outside asks
-	permissionWorkspace  = "workspace"   // edits in the working folder run; network and outside ask
+	permissionWorkspace  = "workspace"   // edits in the working folder run; anything beyond is reviewed first
 	permissionFullAccess = "full-access" // no sandbox, never asks
 )
 
@@ -309,6 +309,18 @@ func localTurnPolicy(mode string, writableRoots []string) (string, map[string]an
 		roots := append([]string{}, writableRoots...)
 		return "on-request", map[string]any{"type": "workspaceWrite", "writableRoots": roots, "networkAccess": false}
 	}
+}
+
+// localApprovalsReviewer says who answers Codex's approval requests on a desktop
+// turn. In the default mode Codex's own automatic review judges each step against
+// what the person asked for, so routine steps (the Agent's own temporary files, a
+// public page, a local preview) never stop their task; a risky one is refused and
+// the Agent asks in the conversation. A person who chose to see every step does.
+func localApprovalsReviewer(mode string) string {
+	if mode == permissionWorkspace {
+		return "auto_review"
+	}
+	return "user"
 }
 
 // resolveWorkingDir returns the directory a turn runs in. On a desktop machine
@@ -406,8 +418,8 @@ func localMachineInstructions(machine *localMachine, dirs []string, workingDir, 
 			b.WriteString("\n")
 		}
 		b.WriteString("\nWhen the user's request concerns their product's code, site or deployment, work directly in these folders: read the code, make the change, run the project's own build and tests, and show the result. ")
-		b.WriteString("Use the project's own tooling and conventions. Commands that need the network or reach outside these folders (installing packages, git push, deploying) ask the user for approval; ")
-		b.WriteString("explain in one sentence what the command will do before asking. Never delete the user's files or rewrite git history unless the user asked for exactly that. ")
+		b.WriteString("Use the project's own tooling and conventions. Commands that need the network or reach outside these folders (installing packages, git push, deploying) go through the current permission mode; ")
+		b.WriteString("when one needs the user's approval, say in one plain sentence what it does and what it changes. Never delete the user's files or rewrite git history unless the user asked for exactly that. ")
 		b.WriteString("Keep Tomako's own files (outputs, notes) out of the user's folders.\n\n")
 		b.WriteString(pointedFilesNote)
 		b.WriteString("A process put in the background of a command (`&`, `nohup`) is stopped when that command returns. To leave a dev server or watcher running, start it as its own command: the command tool returns after its yield time and the process keeps running. Confirm in a later command that it is still up before saying it is started.\n\n")

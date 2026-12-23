@@ -2042,3 +2042,81 @@ func TestBridge_RotateAuthorityReachesTheRunningTurnOfThatReply(t *testing.T) {
 		t.Fatal("rotation did not reach the running turn")
 	}
 }
+
+func TestBridge_BrandRejectionNamesOnlyCorrelatedMissingFields(t *testing.T) {
+	for _, tc := range []struct {
+		stage, status string
+		fields        any
+		wantHint      bool
+	}{
+		{"core", "rejected", []string{"audienceSegments[0].concern", "audienceSegments[2].channelDetails"}, true},
+		{"core", "rejected", []string{"audienceSegments[0].concern", "private input"}, false},
+		{"core", "rejected", []string{"audienceSegments[1].channelDetails[private input]"}, false},
+		{"core", "rejected", map[string]any{"detail": "private input"}, false},
+		{"core", "rejected", nil, false},
+		{"core", "persisted", []string{"audienceSegments[0].concern"}, false},
+		{"competitors", "rejected", []string{"audienceSegments[0].concern"}, false},
+		{"core", "unknown", []string{"audienceSegments[0].concern"}, false},
+	} {
+		result := &bridgeResultRequest{replyCtx: "task", stage: tc.stage, ack: make(chan error, 1)}
+		adapter := &bridgeAdapter{resultRequests: map[string]*bridgeResultRequest{"ref": result}}
+		reply := map[string]any{"ref_id": "ref", "stage": tc.stage, "status": tc.status, "reply_ctx": "wrong", "missing_fields": tc.fields, "detail": "private input"}
+		wrong, _ := json.Marshal(reply)
+		adapter.handleStructuredResultAck(wrong)
+		if len(result.ack) > 0 {
+			t.Fatal("other task accepted")
+		}
+		reply["reply_ctx"] = "task"
+		raw, _ := json.Marshal(reply)
+		adapter.handleStructuredResultAck(raw)
+		if len(result.ack) != 1 {
+			t.Fatal("missing acknowledgement")
+		}
+		err := <-result.ack
+		msg := fmt.Sprint(err)
+		if (err == nil) != (tc.status == "persisted") || strings.Contains(msg, "private input") || strings.Contains(msg, "audienceSegments[0].concern") != tc.wantHint {
+			t.Errorf("%v %v: %s", tc.stage, tc.status, msg)
+		}
+	}
+}
+
+func TestBridge_BrandLimitsAreScopedTypedAndActionable(t *testing.T) {
+	for _, tc := range []struct {
+		stage, status, limit, hint string
+	}{
+		{"core", "rejected", `{"field":"core.categories","maximum":4,"actual":5}`, "core.categories has 5 distinct items, maximum 4"},
+		{"core", "rejected", `{"field":"core.oneLiner","maximum":500,"actual":501}`, "core.oneLiner has 501 characters, maximum 500"},
+		{"core", "rejected", `{"field":"core.targetMarkets[]","maximum":80,"actual":81}`, "core.targetMarkets[] has 81 characters, maximum 80"},
+		{"core", "rejected", `{"field":"core.categories private data","maximum":4,"actual":5}`, ""},
+		{"core", "rejected", `{"field":"core.keyFeatures","maximum":4,"actual":5}`, ""},
+		{"core", "rejected", `{"field":"core.categories","maximum":4,"actual":4}`, ""},
+		{"core", "rejected", `{"field":"core.categories","maximum":-4,"actual":5}`, ""},
+		{"core", "rejected", `{"field":"core.categories","maximum":"private data","actual":5}`, ""},
+		{"core", "rejected", `"private data"`, ""},
+		{"competitors", "rejected", `{"field":"core.categories","maximum":4,"actual":5}`, ""},
+		{"core", "persisted", `{"field":"core.categories","maximum":4,"actual":5}`, ""},
+		{"core", "unknown", `{"field":"core.categories","maximum":4,"actual":5}`, ""},
+	} {
+		req := &bridgeResultRequest{replyCtx: "task", stage: tc.stage, ack: make(chan error, 1)}
+		a := &bridgeAdapter{resultRequests: map[string]*bridgeResultRequest{"r": req}}
+		reply := map[string]any{"ref_id": "r", "reply_ctx": "another", "stage": tc.stage, "status": tc.status, "field_limit": json.RawMessage(tc.limit), "detail": "private data"}
+		raw, _ := json.Marshal(reply)
+		a.handleStructuredResultAck(raw)
+		if len(req.ack) != 0 {
+			t.Fatal("cross-task receipt accepted")
+		}
+		reply["reply_ctx"] = "task"
+		raw, _ = json.Marshal(reply)
+		a.handleStructuredResultAck(raw)
+		if len(req.ack) != 1 {
+			t.Fatal("missing acknowledgement")
+		}
+		err := <-req.ack
+		msg := fmt.Sprint(err)
+		if (err == nil) != (tc.status == "persisted") || strings.Contains(msg, "private data") ||
+			(tc.hint == "" && strings.Contains(msg, "maximum")) ||
+			(tc.hint != "" && (!strings.Contains(msg, tc.hint) || !strings.Contains(msg, "complete profile once"))) {
+			t.Errorf("%s %s: %s", tc.stage, tc.status, msg)
+		}
+	}
+}

@@ -175,3 +175,51 @@ func TestSymlinkedScratchSpaceFallsBackToTheWorkspaceTemporaryDirectory(t *testi
 		t.Fatalf("advertised a linked directory: %q", text)
 	}
 }
+
+func desktopScratchTestSession(chatSessionID string) *appServerSession {
+	return &appServerSession{ownComputer: true, localMachine: &localMachine{Name: "Mac"},
+		runtime: core.SessionRuntime{ChatSessionID: chatSessionID}}
+}
+
+// Two desktop conversations in the same folder used to share the system's
+// temporary directory and overwrote each other's outputs/research-report.html.
+func TestDesktopConversationsDoNotShareTheSystemTemporaryDirectory(t *testing.T) {
+	temp := t.TempDir()
+	t.Setenv("TMPDIR", temp)
+	first, ok := threadTMPDIR(desktopScratchTestSession("csess-a"))
+	second, _ := threadTMPDIR(desktopScratchTestSession("csess-b"))
+	again, _ := threadTMPDIR(desktopScratchTestSession("csess-a"))
+	if !ok || first == second || first != again {
+		t.Fatalf("scratch = %q, %q, %q", first, second, again)
+	}
+	for _, dir := range []string{first, second} {
+		info, err := os.Stat(dir)
+		if err != nil || info.Mode().Perm() != 0o700 || filepath.Dir(filepath.Dir(dir)) != filepath.Clean(temp) {
+			t.Fatalf("%q must be a private directory inside the writable temporary directory: %v", dir, err)
+		}
+	}
+	// Chromium and other tools put sockets below TMPDIR; macOS allows 104 bytes.
+	if extra := len(first) - len(temp); extra > 20 {
+		t.Fatalf("scratch adds %d bytes to every path", extra)
+	}
+}
+
+func TestDesktopScratchExpiresOnlyWhenUnused(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	now := time.Now()
+	old := desktopScratchTestSession("csess-old").prepareConversationScratch(now.Add(-conversationScratchTTL - time.Hour))
+	recent := desktopScratchTestSession("csess-recent").prepareConversationScratch(now.Add(-time.Hour))
+	desktopScratchTestSession("csess-now").prepareConversationScratch(now)
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("expired scratch kept: %v", err)
+	}
+	if _, err := os.Stat(recent); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDesktopTurnWithoutAConversationKeepsTheSystemTemporaryDirectory(t *testing.T) {
+	if got, ok := threadTMPDIR(desktopScratchTestSession("")); ok {
+		t.Fatalf("TMPDIR = %q", got)
+	}
+}

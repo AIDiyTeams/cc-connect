@@ -41,3 +41,18 @@ func TestCoreBrandAnalysisKeepsAProfileWithFewerThanThreeFeatures(t *testing.T) 
 		t.Fatal("a profile without any feature was accepted")
 	}
 }
+
+func TestCoreBrandAnalysisExplainsFeatureObjectsInsteadOfAskingForMoreFeatures(t *testing.T) {
+	profile := coreProfile("SaaS")
+	profile["keyFeatures"] = []any{map[string]any{"name": "Observed capability", "evidence": "Verified in FAQ"}}
+	_, err := normalizeCoreBrandAnalysis(profile)
+	if err == nil || !strings.Contains(err.Error(), "array of strings") || !strings.Contains(err.Error(), "not an object") {
+		t.Errorf("unhelpful correction: %v", err)
+	}
+	profile["keyFeatures"] = []any{"Observed capability (verified in FAQ)"}
+	profile["pricing"] = "One-time credits, no recurring grant"
+	out, err := normalizeCoreBrandAnalysis(profile)
+	if err != nil || out["pricing"] != profile["pricing"] || len(out["keyFeatures"].([]any)) != 1 {
+		t.Errorf("valid correction missing: %v", err)
+	}
+}
