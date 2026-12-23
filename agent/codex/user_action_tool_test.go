@@ -86,23 +86,23 @@ func TestUserActionDoesNotTreatAnAcknowledgementAsAttachmentEvidence(t *testing.
 	}
 }
 
-func TestHandoffsAreOfferedOnlyWhenSomeoneIsWaiting(t *testing.T) {
+func TestObjectLinksDoNotRequireAWaitingUser(t *testing.T) {
 	for _, tc := range []struct {
 		name, scene, chat, profile string
-		wantHandoff                bool
+		wantLinks, wantHandoff     bool
 	}{
-		{"chat", "studio_chat", "c", "", true},
-		{"scheduled conversation", "studio_chat", "c", "unattended", false},
-		{"creator task", "kol_creator_discovery", "", "", false},
-		{"machine-only analysis", "brand_analysis", "", "", false},
+		{"chat", "studio_chat", "c", "", true, true},
+		{"scheduled conversation", "studio_chat", "c", "unattended", true, false},
+		{"creator task", "kol_creator_discovery", "", "", true, false},
+		{"machine-only analysis", "brand_analysis", "", "", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &appServerSession{developerInstructionsManaged: true, runtime: core.SessionRuntime{
 				Scene: tc.scene, ChatSessionID: tc.chat, ExecutionProfile: tc.profile, DeveloperInstructions: "application policy",
 			}}
 			text := s.turnDeveloperInstructions()["settings"].(map[string]any)["developer_instructions"].(string)
-			if strings.Contains(text, userHandoffInstructions) != tc.wantHandoff {
-				t.Fatal("blocking handoffs are only for a person who is waiting")
+			if strings.Contains(text, objectLinkInstructions) != tc.wantLinks || strings.Contains(text, userHandoffInstructions) != tc.wantHandoff {
+				t.Fatal("reply navigation and blocking handoffs have different audiences")
 			}
 		})
 	}

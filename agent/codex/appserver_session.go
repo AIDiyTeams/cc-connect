@@ -1372,6 +1372,10 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 		if chat && !s.runtime.Unattended() {
 			policy = userHandoffInstructions + "\n\n" + policy
 		}
+		// A finished schedule or creator-discovery task can leave links for later without waiting for a user.
+		if len(s.runtime.OutputSchema) == 0 && (chat || s.runtime.Scene == "kol_creator_discovery") {
+			policy = objectLinkInstructions + "\n\n" + policy
+		}
 	}
 	if policy != "" {
 		prefix := defaultModePrefix
