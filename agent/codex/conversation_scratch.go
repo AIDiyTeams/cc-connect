@@ -1,6 +1,8 @@
 package codex
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"os"
@@ -61,15 +63,46 @@ func (s *appServerSession) prepareConversationScratch(now time.Time) string {
 	s.runtimeMu.RLock()
 	chatSessionID := s.runtime.ChatSessionID
 	s.runtimeMu.RUnlock()
-	dir := conversationScratchPath(s.workDir, s.permissionsProfile, chatSessionID)
+	dir, prepare := conversationScratchPath(s.workDir, s.permissionsProfile, chatSessionID), prepareConversationScratchDir
+	if s.ownComputer {
+		dir, prepare = localConversationScratchPath(chatSessionID), prepareLocalConversationScratchDir
+	}
 	if dir == "" {
 		return ""
 	}
-	if err := prepareConversationScratchDir(dir, now); err != nil {
+	if err := prepare(dir, now); err != nil {
 		slog.Warn("codex: conversation scratch dir unavailable; using the workspace temporary directory", "error", err)
 		return ""
 	}
 	return dir
+}
+
+// localConversationScratchPath is a desktop conversation's scratch directory. These conversations run in the
+// person's own folders, and all of them shared the system's temporary directory: two that saved a page under the
+// same suggested name overwrote each other's, and the reply's change list counted the other page as removed lines
+// (2026-12-16). The directory lies inside the system's temporary directory, which the sandbox already lets
+// commands write, and its name is short because tools put Unix sockets below TMPDIR, whose paths may have 104 bytes.
+func localConversationScratchPath(chatSessionID string) string {
+	name := conversationScratchName(chatSessionID)
+	if name == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(name))
+	return filepath.Join(os.TempDir(), "tomako", hex.EncodeToString(sum[:5]))
+}
+
+func prepareLocalConversationScratchDir(dir string, now time.Time) error {
+	root := filepath.Dir(dir)
+	for _, path := range []string{root, dir} {
+		if err := ensureFencedPrivateDir(path, 0o700); err != nil {
+			return err
+		}
+	}
+	if err := os.Chtimes(dir, now, now); err != nil {
+		return fmt.Errorf("codex: mark conversation scratch dir used: %w", err)
+	}
+	removeExpiredConversationScratch(root, dir, now)
+	return nil
 }
 
 // conversationScratchReady reports whether dir, its conversations parent and

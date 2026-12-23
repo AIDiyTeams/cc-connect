@@ -209,7 +209,8 @@ func TestClaudePlanTurnUsesTomakoToolsApprovalsAndFinalAnswer(t *testing.T) {
 		return map[string]any{}
 	})
 
-	if toolCall["tool"] != "tomako_web_search" || toolCall["threadId"] != thread {
+	// The bridge's call carries claude's tool_use id, so the step it shows gets the call's result.
+	if toolCall["tool"] != "tomako_web_search" || toolCall["threadId"] != thread || toolCall["callId"] != "tu1" {
 		t.Fatalf("tool call = %v", toolCall)
 	}
 	if approval["command"] != "ls" {
@@ -284,17 +285,47 @@ func TestClaudePlanOwnSignInLeavesClaudeHomeUnset(t *testing.T) {
 	}
 }
 
+func TestClaudePlanCommandsUseTheConversationsOwnScratch(t *testing.T) {
+	env := withScratch([]string{"PATH=/bin", "TMPDIR=/T/", "CLAUDE_CODE_TMPDIR=/old"}, "/T/tomako/a1")
+	if got := strings.Join(env, " "); got != "PATH=/bin TMPDIR=/T/tomako/a1 CLAUDE_CODE_TMPDIR=/T/tomako/a1" {
+		t.Fatalf("env = %q", got)
+	}
+	if got := withScratch([]string{"TMPDIR=/T/"}, ""); len(got) != 1 || got[0] != "TMPDIR=/T/" {
+		t.Fatalf("without a scratch the environment stays: %v", got)
+	}
+	if box := sandboxJSON("auto", (&server{scratch: "/T/tomako/a1"}).scratchRoots()); !strings.Contains(box, `"/T/tomako/a1"`) {
+		t.Fatalf("the sandbox must let commands write it: %s", box)
+	}
+}
+
+func TestClaudePlanSandboxOnlyWhenAutoModeDecidesAlone(t *testing.T) {
+	for mode, want := range map[string]bool{"auto": true, "default": false, "bypassPermissions": false} {
+		box := sandboxSettings(mode, nil)["sandbox"].(map[string]any)
+		if box["enabled"] != want || box["autoAllowBashIfSandboxed"] != true {
+			t.Errorf("sandboxSettings(%q) = %v", mode, box)
+		}
+	}
+	roots := writableRoots(map[string]any{"type": "workspaceWrite", "writableRoots": []any{"/Users/a/Project", ""}})
+	got := sandboxJSON("auto", roots)
+	for _, want := range []string{`"allowWrite":["/tmp","/private/tmp","/Users/a/Project"]`, `"allowLocalBinding":true`, `"enabled":true`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("sandbox settings %s lack %s", got, want)
+		}
+	}
+}
+
 func TestClaudePlanPermissionMode(t *testing.T) {
 	cases := []struct {
-		approval, sandbox, want string
+		approval, sandbox, reviewer, want string
 	}{
-		{"never", "danger-full-access", "bypassPermissions"},
-		{"never", "workspace-write", "auto"},
-		{"on-request", "workspace-write", "default"},
-		{"", "", ""},
+		{"never", "danger-full-access", "user", "bypassPermissions"},
+		{"never", "workspace-write", "user", "auto"},
+		{"on-request", "workspace-write", "auto_review", "auto"},
+		{"on-request", "read-only", "user", "default"},
+		{"", "", "", ""},
 	}
 	for _, c := range cases {
-		if got := permissionMode(c.approval, c.sandbox); got != c.want {
+		if got := permissionMode(c.approval, c.sandbox, c.reviewer); got != c.want {
 			t.Errorf("permissionMode(%q, %q) = %q, want %q", c.approval, c.sandbox, got, c.want)
 		}
 	}

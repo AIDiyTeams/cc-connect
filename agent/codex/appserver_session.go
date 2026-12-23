@@ -289,6 +289,9 @@ type appServerSession struct {
 	localProjectDirs []string
 	// The user's computer when running in the desktop app; nil on cloud hosts.
 	localMachine *localMachine
+	// An unfenced conversation in the desktop app; known from the start, unlike
+	// localMachine, so an eager resume already gets the conversation's scratch.
+	ownComputer bool
 	// surfaceSteps caches browser/app step cards between a tool's start and return.
 	surfaceSteps surfaceStepTracker
 	// Catalog and filesystem exclusions are immutable for a launched process.
@@ -340,6 +343,7 @@ func newAppServerSession(ctx context.Context, machine *localMachine, url, workDi
 		workingMemory:                machine.usesAccountHome(codexHome),
 		subscription:                 len(startupRuntime) > 0 && startupRuntime[0].UsesSubscription(),
 		binary:                       "codex",
+		ownComputer:                  machine != nil && strings.TrimSpace(permissionsProfile) == "",
 	}
 	if s.subscription {
 		claudePlan := startupRuntime[0].SubscriptionHarness == core.SubscriptionHarnessClaude
@@ -871,8 +875,10 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 		params["approvalPolicy"] = "never"
 	} else if s.localMachine != nil {
 		// The thread starts under the person's current mode; each turn re-applies it.
-		approval, sandbox := localTurnPolicy(s.localMachine.permissionModeFor(s.chatSessionID()), nil)
+		mode := s.localMachine.permissionModeFor(s.chatSessionID())
+		approval, sandbox := localTurnPolicy(mode, nil)
 		params["approvalPolicy"] = approval
+		params["approvalsReviewer"] = localApprovalsReviewer(mode)
 		params["sandbox"] = map[string]string{"readOnly": "read-only", "dangerFullAccess": "danger-full-access"}[sandbox["type"].(string)]
 		if params["sandbox"] == "" {
 			params["sandbox"] = "workspace-write"
@@ -1096,8 +1102,10 @@ func (s *appServerSession) turnStartParams(threadID string, input []map[string]a
 		params["approvalPolicy"] = "never"
 	} else if s.localMachine != nil {
 		// A desktop turn runs under the mode the person chose on this computer.
-		approval, sandbox := localTurnPolicy(s.localMachine.permissionModeFor(s.chatSessionID()), s.localWritableRoots())
+		mode := s.localMachine.permissionModeFor(s.chatSessionID())
+		approval, sandbox := localTurnPolicy(mode, s.localWritableRoots())
 		params["approvalPolicy"] = approval
+		params["approvalsReviewer"] = localApprovalsReviewer(mode)
 		params["sandboxPolicy"] = sandbox
 	} else if approval, _ := appServerModeSettings(s.mode); approval != "" {
 		params["approvalPolicy"] = approval
@@ -1363,6 +1371,10 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 		chat := strings.TrimSpace(s.runtime.ChatSessionID) != ""
 		if chat && !s.runtime.Unattended() {
 			policy = userHandoffInstructions + "\n\n" + policy
+		}
+		// A finished schedule or creator-discovery task can leave links for later without waiting for a user.
+		if len(s.runtime.OutputSchema) == 0 && (chat || s.runtime.Scene == "kol_creator_discovery") {
+			policy = objectLinkInstructions + "\n\n" + policy
 		}
 	}
 	if policy != "" {
@@ -2387,8 +2399,15 @@ func brandAnalysisDynamicTools() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"stage":  map[string]any{"type": "string", "enum": []string{"core", "competitors"}},
-					"result": map[string]any{"type": "object"},
+					"stage": map[string]any{"type": "string", "enum": []string{"core", "competitors"}},
+					"result": map[string]any{
+						"type":        "object",
+						"description": "For core, send each keyFeatures item as a string, never an object. Keep pricing as a single string if evidenced. Include the concern text for each audienceSegments item.",
+						"properties": map[string]any{
+							"keyFeatures": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"pricing":     map[string]any{"type": "string"},
+						},
+					},
 				},
 				"required":             []string{"stage", "result"},
 				"additionalProperties": false,
@@ -2552,7 +2571,7 @@ func normalizeCoreBrandAnalysis(result map[string]any) (map[string]any, error) {
 	// demanding three here failed small sites whose evidence honestly shows fewer.
 	features := distinctTexts(result["keyFeatures"])
 	if len(features) == 0 {
-		return nil, fmt.Errorf("core.keyFeatures requires at least 1 evidenced feature")
+		return nil, fmt.Errorf("core.keyFeatures requires a nonempty array of strings. Rewrite each evidenced feature as one string, not an object. Keep all supported details and submit the complete core once without recrawling.")
 	}
 	clean["keyFeatures"] = stringsToAny(features)
 	if categories := distinctTexts(result["categories"]); len(categories) > 0 {

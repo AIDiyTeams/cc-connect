@@ -377,6 +377,8 @@ type interactiveState struct {
 	platform               Platform
 	replyCtx               any
 	currentMessageID       string
+	deliveredMessageID     string // terminal machine reply sent for this turn, protected by mu
+	workerRetired          bool   // the old queue was detached on normal completion, not a timeout
 	workspaceDir           string
 	agent                  Agent
 	mu                     sync.Mutex
@@ -576,6 +578,10 @@ func (s *interactiveState) isStopped() bool {
 func (s *interactiveState) markStopped() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.markStoppedLocked()
+}
+
+func (s *interactiveState) markStoppedLocked() {
 	if s.stopped {
 		return
 	}
@@ -3169,6 +3175,11 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			}
 			return
 		}
+		// A single-use worker can retire between the busy check and queue
+		// admission. Its logical session is ready for a fresh worker.
+		if e.waitForStoppedTurnLock(session, interactiveKey, stoppedTurnLockWait) {
+			goto sessionLocked
+		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
 		return
 	}
@@ -3293,6 +3304,10 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 	// EventResult that never arrives. Instead, the event loop sends the
 	// message after the current turn's EventResult is received.
 	state.mu.Lock()
+	if state.workerRetired {
+		state.mu.Unlock()
+		return false
+	}
 	if e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
 		snap := userMessageWatermarkSnapshotLocked(state)
 		state.mu.Unlock()
@@ -3948,9 +3963,13 @@ func (e *Engine) lookupPendingInteraction(sessionKey, interactionID string) (*in
 	return nil, nil
 }
 
+// hasPendingInteraction includes cards that did not pause their turn: their answer is steered into it.
 func (e *Engine) hasPendingInteraction(sessionKey, interactionID string) bool {
-	_, pending := e.lookupPendingInteraction(sessionKey, interactionID)
-	return pending != nil
+	if _, pending := e.lookupPendingInteraction(sessionKey, interactionID); pending != nil {
+		return true
+	}
+	_, detached := e.lookupDetachedInteraction(sessionKey, interactionID)
+	return detached != nil
 }
 
 const interactionSkippedAnswer = "__tomako_skipped__"
@@ -4284,6 +4303,7 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 	state.platform = p
 	state.replyCtx = msg.ReplyCtx
 	state.currentMessageID = msg.MessageID
+	state.deliveredMessageID = ""
 	state.turnBudgetSeconds = msg.Runtime.TurnBudgetSeconds
 	state.mediaDeliveryMode = msg.Runtime.MediaDeliveryMode
 	state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
@@ -4407,6 +4427,12 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
 	stopTyping = nil // ownership transferred; prevent defer from double-stopping
+
+	// The queue and foreground lock still belong to this turn.
+	if e.releaseCompletedWorker(interactiveKey, session, state, msg) {
+		unlocked = true
+		return
+	}
 
 	// Guard against a narrow race: a message may have been queued between
 	// processInteractiveEvents observing an empty queue and returning here
@@ -6487,7 +6513,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			fullResponse := event.Content
 			machine, machineChannel := p.(MachineReplyChannel)
-			terminalAnswer := machineChannel && machine.IsMachineReplyChannel(replyCtx) && strings.TrimSpace(fullResponse) != ""
+			machineReply := machineChannel && machine.IsMachineReplyChannel(replyCtx)
+			terminalAnswer := machineReply && strings.TrimSpace(fullResponse) != ""
 			// When tool progress is hidden, segmentStart stays 0 and textParts
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
@@ -6498,6 +6525,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			} else if fullResponse == "" && len(textParts) > 0 {
 				fullResponse = strings.Join(textParts, "")
 			}
+			// Codex emits the answer as EventText followed by an empty EventResult.
+			// Keep the distinction for rendering, but check for a real body after
+			// assembly and before the empty-response fallback.
+			machineBody := machineReply && strings.TrimSpace(fullResponse) != ""
 			// A clean EventResult with no text and no tool activity is not a
 			// successful turn. Codex can emit this shape after an upstream model
 			// provider rejects every retry (for example, insufficient balance).
@@ -6662,6 +6693,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Unlock()
 
 			replyStart := time.Now()
+			sentAnswer := false
 
 			// --- StreamingCard path ---
 			if streamCard != nil && !streamCard.Failed() {
@@ -6774,6 +6806,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError) {
 							return
 						}
+						sentAnswer = strings.TrimSpace(unsent) != ""
 					}
 				}
 			} else if suppressDuplicate {
@@ -6786,12 +6819,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				slog.Debug("EventResult: suppressed duplicate side-channel text", "response_len", len(fullResponse))
 			} else if sp.finish(fullResponse, statusFooter) {
+				sentAnswer = true
 				slog.Debug("EventResult: finalized via stream preview", "response_len", len(fullResponse), "footer_len", len(statusFooter))
 			} else {
 				slog.Debug("EventResult: sending via p.Send (preview inactive or failed)", "response_len", len(fullResponse), "footer_len", len(statusFooter))
 				if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError) {
 					return
 				}
+				sentAnswer = true
 			}
 
 			if elapsed := time.Since(replyStart); elapsed >= slowPlatformSend {
@@ -6849,6 +6884,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Check for queued messages — if present, continue the event loop
 			// for the next turn instead of returning.
 			state.mu.Lock()
+			if machineBody && sentAnswer && !isSilent {
+				state.deliveredMessageID = msgID
+			}
 			droppedStale := 0
 			for len(state.pendingMessages) > 0 && e.isStaleUserMessageLocked(state, state.pendingMessages[0].userMessageTimeMs) {
 				state.pendingMessages = state.pendingMessages[1:]

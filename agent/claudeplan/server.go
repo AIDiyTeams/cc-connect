@@ -221,6 +221,8 @@ type server struct {
 	model        string
 	effort       string
 	mode         string
+	scratch      string // the conversation's own temporary directory, "" without one
+	sandbox      string // the sandbox settings claude last got, as JSON
 	tools        []tool
 	promptFile   string
 	pendingNotes []string
@@ -231,6 +233,7 @@ type server struct {
 	heldText     *heldMessage
 	msgSeq       int
 	toolItems    map[string]map[string]any // tool_use id → started item
+	calledTools  map[string]bool           // tool_use ids already handed to the bridge
 	usage        tokenUsage
 }
 
@@ -245,7 +248,7 @@ type tokenUsage struct {
 }
 
 func newServer(opts options, out io.Writer) *server {
-	return &server{opts: opts, out: out, waiting: map[int64]chan json.RawMessage{}, toolItems: map[string]map[string]any{}, model: opts.model, effort: opts.effort}
+	return &server{opts: opts, out: out, waiting: map[int64]chan json.RawMessage{}, toolItems: map[string]map[string]any{}, calledTools: map[string]bool{}, model: opts.model, effort: opts.effort}
 }
 
 // ── client side (the bridge, speaking app-server JSON-RPC) ──────────────────
@@ -410,12 +413,13 @@ func (s *server) launch(resume bool, params map[string]any) (string, error) {
 		s.model = model
 	}
 	if config, _ := params["config"].(map[string]any); config != nil {
+		s.scratch, _ = config["shell_environment_policy.set.TMPDIR"].(string)
 		if effort, _ := config["model_reasoning_effort"].(string); effort != "" {
 			s.effort = effort
 		}
 	}
 	s.tools = parseTools(params["dynamicTools"])
-	s.mode = permissionMode(params["approvalPolicy"], params["sandbox"])
+	s.mode = permissionMode(params["approvalPolicy"], params["sandbox"], params["approvalsReviewer"])
 	instructions, _ := params["developerInstructions"].(string)
 	if base, _ := params["baseInstructions"].(string); strings.TrimSpace(base) != "" {
 		instructions = strings.TrimSpace(base + "\n\n" + instructions)
@@ -432,6 +436,10 @@ func (s *server) launch(resume bool, params map[string]any) (string, error) {
 	if s.mode != "" {
 		args = append(args, "--permission-mode", s.mode)
 	}
+	if s.mode == "auto" {
+		s.sandbox = sandboxJSON(s.mode, s.scratchRoots())
+		args = append(args, "--settings", s.sandbox)
+	}
 	if strings.TrimSpace(instructions) != "" {
 		file, err := writePromptFile(instructions)
 		if err != nil {
@@ -447,7 +455,7 @@ func (s *server) launch(resume bool, params map[string]any) (string, error) {
 	}
 	cmd := exec.Command(s.opts.claude, args...)
 	cmd.Dir = s.cwd
-	cmd.Env = claudeEnv(os.Environ(), s.opts.own)
+	cmd.Env = withScratch(claudeEnv(os.Environ(), s.opts.own), s.scratch)
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -492,6 +500,29 @@ func claudeEnv(env []string, own bool) []string {
 		out = append(out, "CLAUDE_CONFIG_DIR="+home)
 	}
 	return append(out, "DISABLE_AUTOUPDATER=1")
+}
+
+// scratchRoots are the folders claude's sandbox must let commands write for their temporary files.
+func (s *server) scratchRoots() []string {
+	if !filepath.IsAbs(s.scratch) {
+		return nil
+	}
+	return []string{s.scratch}
+}
+
+// withScratch gives claude and its commands the conversation's own temporary directory, which Codex gets through
+// its shell environment policy. Sandboxed commands get their TMPDIR from CLAUDE_CODE_TMPDIR instead.
+func withScratch(env []string, scratch string) []string {
+	if !filepath.IsAbs(scratch) {
+		return env
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "TMPDIR=") && !strings.HasPrefix(kv, "CLAUDE_CODE_TMPDIR=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "TMPDIR="+scratch, "CLAUDE_CODE_TMPDIR="+scratch)
 }
 
 func (s *server) mcpConfig() string {
@@ -612,10 +643,18 @@ func (s *server) startTurn(params map[string]any) (string, error) {
 	notes := s.pendingNotes
 	s.pendingNotes = nil
 	thread := s.thread
-	mode := permissionMode(params["approvalPolicy"], sandboxType(params["sandboxPolicy"]))
+	mode := permissionMode(params["approvalPolicy"], sandboxType(params["sandboxPolicy"]), params["approvalsReviewer"])
 	modeChanged := mode != "" && mode != s.mode
 	if modeChanged {
 		s.mode = mode
+	}
+	sandbox := ""
+	if s.mode == "auto" || s.sandbox != "" {
+		sandbox = sandboxJSON(s.mode, append(s.scratchRoots(), writableRoots(params["sandboxPolicy"])...))
+	}
+	sandboxChanged := sandbox != "" && sandbox != s.sandbox
+	if sandboxChanged {
+		s.sandbox = sandbox
 	}
 	model, _ := params["model"].(string)
 	modelChanged := model != "" && model != s.model
@@ -631,6 +670,9 @@ func (s *server) startTurn(params map[string]any) (string, error) {
 
 	if modeChanged {
 		s.toClaude(controlRequest("set_permission_mode", map[string]any{"mode": mode}))
+	}
+	if sandboxChanged {
+		s.toClaude(controlRequest("apply_flag_settings", map[string]any{"settings": json.RawMessage(sandbox)}))
 	}
 	if modelChanged {
 		s.toClaude(controlRequest("set_model", map[string]any{"model": model}))
@@ -725,8 +767,9 @@ func imageBlock(path string) (map[string]any, bool) {
 
 // permissionMode maps the thread's Codex approval policy and sandbox to
 // claude's permission mode: "never" asks nobody (full access only when the
-// sandbox is off, else claude's own auto mode); anything else asks the person.
-func permissionMode(approval any, sandbox any) string {
+// sandbox is off, else claude's own auto mode); an automatic reviewer is that same
+// auto mode; anything else asks the person.
+func permissionMode(approval, sandbox, reviewer any) string {
 	policy, _ := approval.(string)
 	box, _ := sandbox.(string)
 	switch policy {
@@ -738,7 +781,45 @@ func permissionMode(approval any, sandbox any) string {
 		}
 		return "auto"
 	}
+	if reviewer == "auto_review" {
+		return "auto"
+	}
 	return "default"
+}
+
+// sandboxSettings keeps claude's own sandbox on exactly when its auto mode decides alone. auto mode judges a command
+// by what it says, so `bash report.sh` passes even when the script quietly uploads a key or deletes a file; inside the
+// sandbox those steps fail (writes outside the working folder, unlisted hosts) and claude must ask to leave it, which
+// auto mode then judges with that reason in view, as Codex's workspace sandbox and automatic review do. Sandboxed
+// commands need no question. Asking every step and full access keep claude's behaviour without it. Like Codex's
+// workspace sandbox it may also write the temporary folders and the folders granted on this computer, and serve a
+// local preview.
+func sandboxSettings(mode string, roots []string) map[string]any {
+	write := append([]string{"/tmp", "/private/tmp"}, roots...)
+	return map[string]any{"sandbox": map[string]any{
+		"enabled":                  mode == "auto",
+		"autoAllowBashIfSandboxed": true,
+		"network":                  map[string]any{"allowLocalBinding": true},
+		"filesystem":               map[string]any{"allowWrite": write},
+	}}
+}
+
+func sandboxJSON(mode string, roots []string) string {
+	data, _ := json.Marshal(sandboxSettings(mode, roots))
+	return string(data)
+}
+
+// writableRoots are the extra folders a workspace-write turn may write (the folders granted on this computer).
+func writableRoots(policy any) []string {
+	p, _ := policy.(map[string]any)
+	list, _ := p["writableRoots"].([]any)
+	roots := make([]string, 0, len(list))
+	for _, item := range list {
+		if root, _ := item.(string); root != "" {
+			roots = append(roots, root)
+		}
+	}
+	return roots
 }
 
 func sandboxType(policy any) string {
