@@ -384,6 +384,8 @@ type interactiveState struct {
 	mu                     sync.Mutex
 	stopCh                 chan struct{}
 	stopped                bool
+	carryQueue             bool          // an ended turn transfers its queued successors to a fresh agent
+	remoteEnd              chan struct{} // closed only for a matching terminal bridge turn
 	turnInterrupt          chan struct{} // protected by mu; open while /stop can end the foreground turn in place
 	pending                *pendingPermission
 	detached               map[string]*pendingPermission // interactions shown without pausing the turn, by interaction id
@@ -3294,17 +3296,13 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 	}
 	// Allow queueing when agentSession is nil (session is starting up,
 	// issue #565). Only reject if the session was established and died.
-	if state.agentSession != nil && !state.agentSession.Alive() {
-		return false
-	}
-
 	// Only queue metadata — do NOT send to agent stdin yet.
 	// The agent CLI may treat a mid-turn stdin message as part of the
 	// current turn, causing the event loop to hang waiting for a second
 	// EventResult that never arrives. Instead, the event loop sends the
 	// message after the current turn's EventResult is received.
 	state.mu.Lock()
-	if state.workerRetired {
+	if state.workerRetired || (!state.carryQueue && state.agentSession != nil && !state.agentSession.Alive()) {
 		state.mu.Unlock()
 		return false
 	}
@@ -3561,6 +3559,16 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 		return false
 	}
 found:
+	// A Studio message has its own reply destination. Only a structured
+	// response may resolve a previous turn's question.
+	if rc, ok := msg.ReplyCtx.(*bridgeReplyCtx); ok && strings.HasPrefix(rc.ReplyCtx, "cmsg-") {
+		state.mu.Lock()
+		previous, _ := state.replyCtx.(*bridgeReplyCtx)
+		state.mu.Unlock()
+		if previous != nil && previous.ReplyCtx != rc.ReplyCtx {
+			return false
+		}
+	}
 
 	// AskUserQuestion: interpret user response as an answer, not a permission decision
 	if len(pending.Questions) > 0 {
@@ -3689,9 +3697,10 @@ func newInteractionID() string {
 type awaitOutcome int
 
 const (
-	answerDelivered  awaitOutcome = iota // the user answered; the turn continues with it
-	turnReleased                         // nobody answered in time; the caller ends the turn
-	requestWithdrawn                     // the agent no longer waits on this request; the turn goes on
+	answerDelivered awaitOutcome = iota // the user answered; the turn continues with it
+	turnReleased                        // nobody answered in time; the caller ends the turn
+	turnEndedRemotely
+	requestWithdrawn // the agent no longer waits on this request; the turn goes on
 )
 
 // awaitAnswer blocks until the paused turn is answered. A structured question
@@ -3711,8 +3720,13 @@ func (e *Engine) awaitAnswer(state *interactiveState, pending *pendingPermission
 		defer timer.Stop()
 		release = timer.C
 	}
+	state.mu.Lock()
+	end := state.remoteEnd
+	state.mu.Unlock()
 	outcome := turnReleased
 	select {
+	case <-end:
+		outcome = turnEndedRemotely
 	case <-pending.Resolved:
 		return answerDelivered
 	case <-release:
@@ -5083,6 +5097,7 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 		// Resolve any pending permission so the reader goroutine (or event
 		// loop) does not block on <-pending.Resolved forever.
 		state.mu.Lock()
+		carry := state.carryQueue
 		pending := state.pending
 		state.pending = nil
 		state.mu.Unlock()
@@ -5090,7 +5105,9 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 			pending.resolve()
 		}
 
-		e.notifyDroppedQueuedMessages(state, fmt.Errorf("session reset"))
+		if !carry {
+			e.notifyDroppedQueuedMessages(state, fmt.Errorf("session reset"))
+		}
 	}
 
 	// Close the agent session BEFORE deleting from the map.
@@ -5628,6 +5645,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 	events := state.agentSession.Events()
 	stopCh := state.stopSignal()
+	remoteEnd := make(chan struct{})
+	state.mu.Lock()
+	state.remoteEnd = remoteEnd
+	state.mu.Unlock()
+	defer func() {
+		state.mu.Lock()
+		if state.remoteEnd == remoteEnd {
+			state.remoteEnd = nil
+		}
+		state.mu.Unlock()
+	}()
 	interruptCh := state.openTurnInterrupt()
 	defer state.closeTurnInterrupt(interruptCh)
 	// endInterruptedTurn finishes a turn /stop asked to end in place. The
@@ -5660,6 +5688,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		select {
 		case <-stopCh:
 			sp.discard()
+			return
+		case <-remoteEnd:
+			sp.discard()
+			e.resetKeepingQueuedMessages(sessionKey, state)
 			return
 		case <-interruptCh:
 			endInterruptedTurn()
@@ -6459,6 +6491,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// An approval cannot be continued by a later turn the way a question can, so
 			// it is held until the user answers, stops the turn, or the session closes.
 			outcome := e.awaitAnswer(state, pending, structuredSent && isAskQuestion)
+			if outcome == turnEndedRemotely {
+				sp.discard()
+				e.resetKeepingQueuedMessages(sessionKey, state)
+				return
+			}
 			if outcome == requestWithdrawn {
 				slog.Info("permission request withdrawn by the agent",
 					"request_id", event.RequestID, "interaction_id", pending.InteractionID)
@@ -7343,11 +7380,17 @@ func (e *Engine) interruptInteractiveTurn(sessionKey string) bool {
 // messages queued behind that turn never reached the Agent and are not part of
 // what failed, so they start again on the next Agent instead of being dropped.
 func (e *Engine) resetKeepingQueuedMessages(sessionKey string, state *interactiveState) {
-	carried := takeQueuedMessages(state)
+	// Keep admission open during Close. Retire the queue atomically with
+	// taking it, so a racing successor either transfers or retries admission.
+	state.mu.Lock()
+	state.carryQueue = true
+	state.mu.Unlock()
 	e.cleanupInteractiveState(sessionKey, state)
-	// The state stays reachable until its agent has closed; keep what was
-	// queued meanwhile too.
-	carried = append(carried, takeQueuedMessages(state)...)
+	state.mu.Lock()
+	state.workerRetired = true
+	carried := state.pendingMessages
+	state.pendingMessages = nil
+	state.mu.Unlock()
 	if len(carried) == 0 {
 		return
 	}

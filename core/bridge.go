@@ -58,11 +58,13 @@ type BridgeServer struct {
 	// handBack keeps running turns' deliveries for TURN_SUSPENDED (bridge_handback.go).
 	handBack *turnHandBack
 	// departed is the last adapter of a platform that went away after it
-	// declared turn_resume: its turns keep running and their results are held
+	// declared turn_resume or desktop sync: its turns keep running and their results are held
 	// for its return, under the capabilities it declared. Guarded by mu.
 	departed map[string]*bridgeAdapter
 	// received remembers the turns this process received (bridge_redelivery.go).
-	received *receivedTurns
+	received  *receivedTurns
+	answered  *receivedTurns
+	answering sync.Map // in-flight interaction keys across overlapping connections
 }
 
 type bridgeEngineRef struct {
@@ -351,6 +353,7 @@ func newBridgeServer(port int, token, path string, corsOrigins []string, insecur
 		handBack:                 newTurnHandBack(),
 		departed:                 make(map[string]*bridgeAdapter),
 		received:                 newReceivedTurns(),
+		answered:                 newReceivedTurns(),
 	}
 }
 
@@ -1419,7 +1422,7 @@ func (bs *BridgeServer) sendFinalToAdapter(ctx context.Context, platform string,
 		}
 		return fmt.Errorf("bridge: adapter %q not connected", platform)
 	}
-	if a.capabilities["turn_resume"] && bs.outbox.keepBehindFlush(platform, payload) {
+	if a.holdsEvents() && bs.outbox.keepBehindFlush(platform, payload) {
 		return nil
 	}
 	if !a.writeMu.TryLock() {
@@ -1763,7 +1766,7 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 		// platform_doc:<name>: the shared platform documents this runtime can read.
 		"runtime_capabilities": append([]string{"interaction_text_v1", "turn_steer_v1", "authority_rotation_v1", "output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1",
 			"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1", turnResumeRuntimeCapability,
-			turnRedeliveryDedupeCapability}, platformDocCapabilities()...),
+			turnRedeliveryDedupeCapability, desktopTurnSync}, platformDocCapabilities()...),
 		"instance_id": bs.instanceID,
 	}); err != nil {
 		slog.Debug("bridge: write register ack failed", "error", err)
@@ -1779,12 +1782,14 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 
 	slog.Info("bridge: adapter registered", "platform", reg.Platform, "capabilities", reg.Capabilities)
 	bs.flushOutbox(adapter)
+	adapter.syncDesktopTurns(true)
+	lastRunningSync := time.Now()
 
 	defer func() {
 		bs.mu.Lock()
 		if bs.adapters[reg.Platform] == adapter {
 			delete(bs.adapters, reg.Platform)
-			if adapter.capabilities["turn_resume"] {
+			if adapter.holdsEvents() {
 				bs.departed[reg.Platform] = adapter
 			}
 		}
@@ -1830,10 +1835,17 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 			go adapter.handlePurgeSession(raw)
 		case "forget_conversation":
 			go adapter.handleForgetConversation(raw)
+		case "end_turn":
+			adapter.endDesktopTurn(raw)
 		case "ping":
 			if err := writeJSON(conn, &adapter.writeMu, map[string]any{"type": "pong", "ts": time.Now().UnixMilli()}); err != nil {
 				slog.Debug("bridge: write pong failed", "platform", reg.Platform, "error", err)
 				return
+			}
+			includeRunning := time.Since(lastRunningSync) >= 4*time.Minute
+			adapter.syncDesktopTurns(includeRunning)
+			if includeRunning {
+				lastRunningSync = time.Now()
 			}
 		default:
 			slog.Debug("bridge: unknown message type", "platform", reg.Platform, "type", base.Type)
@@ -1847,6 +1859,21 @@ func (a *bridgeAdapter) handleRespondInteraction(raw json.RawMessage) {
 	if err := json.Unmarshal(raw, &response); err != nil || response.InteractionID == "" || response.SessionKey == "" {
 		slog.Debug("bridge: invalid respond_interaction payload", "error", err)
 		return
+	}
+	// A replay and the original answer can cross on reconnect. An already
+	// delivered answer must never trigger INTERACTION_NOT_PENDING continuation.
+	var answerKey string
+	if a.capabilities[desktopTurnSync] && strings.HasPrefix(response.ReplyCtx, "cmsg-") {
+		key := response.SessionKey + "\x00" + response.ReplyCtx + "\x00" + response.InteractionID
+		if _, busy := a.server.answering.LoadOrStore(a.platform+"\x00"+key, struct{}{}); busy {
+			return
+		}
+		defer a.server.answering.Delete(a.platform + "\x00" + key)
+		answerKey = key
+		if a.server.answered.contains(a.platform, key) {
+			a.sendInteractionResponseStatus(response, "accepted", "")
+			return
+		}
 	}
 	ref := a.server.resolveInteractionEngine(response.SessionKey, response.Project, response.InteractionID)
 	if ref == nil {
@@ -1873,6 +1900,9 @@ func (a *bridgeAdapter) handleRespondInteraction(raw json.RawMessage) {
 		}
 		a.sendInteractionResponseStatus(response, "rejected", code)
 		return
+	}
+	if answerKey != "" {
+		a.server.answered.repeated(a.platform, answerKey, false)
 	}
 	a.sendInteractionResponseStatus(response, "accepted", "")
 }
@@ -2628,7 +2658,7 @@ func (bs *BridgeServer) getAdapter(platform string) *bridgeAdapter {
 }
 
 // adapterFor returns platform's adapter, or, while it is away, the departed one
-// that declared turn_resume: senders keep using its capabilities and their
+// that retains events across reconnects: senders keep using its capabilities and their
 // events are held for its return.
 func (bs *BridgeServer) adapterFor(platform string) *bridgeAdapter {
 	bs.mu.RLock()
@@ -2647,11 +2677,11 @@ func (bs *BridgeServer) holdsFor(platform string) bool {
 	if a == nil {
 		a = bs.departed[platform]
 	}
-	return a != nil && a.capabilities["turn_resume"]
+	return a.holdsEvents()
 }
 
 // sendToAdapter writes msg to platform's adapter. For an adapter that declared
-// turn_resume, an event that settles or delivers a turn is held while the
+// turn_resume or desktop sync, an event that settles or delivers a turn is held while the
 // adapter is away or its write fails, and sent when it registers again
 // (bridge_outbox.go); that counts as sent. Other adapters are unchanged.
 func (bs *BridgeServer) sendToAdapter(platform string, msg map[string]any) error {
@@ -2661,16 +2691,16 @@ func (bs *BridgeServer) sendToAdapter(platform string, msg map[string]any) error
 	departed := bs.departed[platform]
 	bs.mu.RUnlock()
 	if !ok {
-		if departed != nil && departed.capabilities["turn_resume"] && bs.outbox.keep(platform, msg) {
+		if departed != nil && departed.holdsEvents() && bs.outbox.keep(platform, msg) {
 			return nil
 		}
 		return fmt.Errorf("bridge: adapter %q not connected", platform)
 	}
-	if a.capabilities["turn_resume"] && bs.outbox.keepBehindFlush(platform, msg) {
+	if a.holdsEvents() && bs.outbox.keepBehindFlush(platform, msg) {
 		return nil
 	}
 	err := writeJSON(a.conn, &a.writeMu, forAdapter(a, msg))
-	if err != nil && a.capabilities["turn_resume"] && bs.outbox.keep(platform, msg) {
+	if err != nil && a.holdsEvents() && bs.outbox.keep(platform, msg) {
 		slog.Warn("bridge: event held for the adapter's return", "platform", platform, "type", msg["type"], "error", err)
 		return nil
 	}
