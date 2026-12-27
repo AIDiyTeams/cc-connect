@@ -25,13 +25,32 @@ var pageClipProgram string
 var pageClipSlots = make(chan struct{}, 2)
 
 type pageClipRequest struct {
-	URL   string `json:"url"`
-	Quote string `json:"quote"`
+	URL   string   `json:"url"`
+	Quote string   `json:"quote"`
+	Mode  string   `json:"mode,omitempty"`
+	Marks []string `json:"marks,omitempty"`
 }
 
 func (p pageClipRequest) valid() bool {
 	u, err := url.Parse(p.URL)
-	return err == nil && len(p.URL) <= 2048 && u.Scheme == "https" && u.User == nil && u.Port() == "" && u.RawQuery == "" && u.Fragment == "" && strings.Contains(u.Hostname(), ".") && len(strings.TrimSpace(p.Quote)) >= 12 && len(p.Quote) <= 8000
+	switch p.Mode {
+	case "overview":
+		if p.Quote != "" || len(p.Marks) != 0 {
+			return false
+		}
+	case "", "focus", "mark", "crop":
+		if len(strings.TrimSpace(p.Quote)) < 12 || len(p.Quote) > 8000 || len(p.Marks) > 2 || (len(p.Marks) > 0 && p.Mode != "mark" && p.Mode != "crop") {
+			return false
+		}
+		for _, mark := range p.Marks {
+			if len(strings.TrimSpace(mark)) < 12 || len(mark) > 2000 {
+				return false
+			}
+		}
+	default:
+		return false
+	}
+	return err == nil && u.Hostname() != "" && len(p.URL) <= 2048 && u.Scheme == "https" && u.User == nil && u.Port() == "" && u.RawQuery == "" && u.Fragment == "" && strings.Contains(u.Hostname(), ".")
 }
 
 func (m *ManagementServer) handlePageClip(w http.ResponseWriter, r *http.Request) {
@@ -96,7 +115,9 @@ func (m *ManagementServer) handlePageClip(w http.ResponseWriter, r *http.Request
 		return
 	}
 	img, err := jpeg.DecodeConfig(bytes.NewReader(data))
-	if err != nil || len(data) > 1500000 || img.Width < 80 || img.Height < 12 || img.Width > 2000 || img.Height > 900 {
+	retinaViewport := img.Width <= 2560 && img.Height <= 1680 && (req.Mode == "crop" || (img.Width == 2560 && img.Height == 1680))
+	if err != nil || len(data) > 1500000 || img.Width < 80 || img.Height < 12 ||
+		(!retinaViewport && (img.Width > 2000 || img.Height > 900)) {
 		w.WriteHeader(502)
 		return
 	}
