@@ -4,10 +4,10 @@ import {launchVisualBrowser} from './visual-browser.mjs';
 import {startPublicEgressProxy} from './public-egress-proxy.mjs';
 import {readFileSync} from 'node:fs';
 
-function locate(quote) {
+function locate({quote, scroll=true, explicit=false}) {
   const norm = s => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
   const needle = norm(quote);
-  if (needle.length < 12 || !document.body) return null;
+  if (needle.length < (explicit ? 5 : 12) || !document.body) return null;
   // Identify a contiguous visible passage even across adjacent cells. Prefer
   // a full row, and use a DOM range for long wrappers instead of clipping them.
   const visible = n => n instanceof HTMLElement && n.getClientRects().length &&
@@ -42,8 +42,8 @@ function locate(quote) {
     target=document.createRange();
     target.setStart(from.t,0);
     target.setEnd(to.t,to.t.length);
-    from.t.parentElement.scrollIntoView({block:'center',behavior:'instant'});
-  } else node.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+    if(scroll) from.t.parentElement.scrollIntoView({block:'center',behavior:'instant'});
+  } else if(scroll) node.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
   const r=target.getBoundingClientRect();
   if (r.width<80 || r.height<12 || r.height>640 || r.left < -1 || r.right>innerWidth+1) return null;
   if (r.top<0 || r.bottom>innerHeight) return null;
@@ -55,7 +55,7 @@ function locate(quote) {
   const left=Math.max(2,Math.floor(r.left)-7), top=Math.max(2,Math.floor(r.top)-6);
   return {left,top,width:Math.min(innerWidth-2,Math.ceil(r.right)+7)-left,
     height:Math.min(innerHeight-2,Math.ceil(r.bottom)+6)-top,
-    mark:r.height<innerHeight*.42 && node!==document.body && (row!=null ||
+    mark:r.height<innerHeight*.42 && node!==document.body && (explicit || row!=null ||
       norm(node.innerText).length<=needle.length*4 || target!==node)};
 }
 
@@ -69,13 +69,40 @@ function highlight(box) {
   return marker;
 }
 
-async function capture({url,quote}) {
+async function frame(page,{mode,quote,marks=[]}) {
+  if(mode==='overview'){
+    const visible=await page.evaluate(()=>{
+      window.scrollTo(0,0);
+      return document.body?.innerText.trim().length>80 &&
+        !document.querySelector('dialog[open],[aria-modal=true]:not([hidden])')?.getClientRects().length;
+    });
+    return visible ? {boxes:[]} : null;
+  }
+  const first=await page.evaluate(locate,{quote,explicit:!!mode});
+  if(!first) return null;
+  const boxes=[first];
+  for(const text of marks){
+    const next=await page.evaluate(locate,{quote:text,scroll:false,explicit:true});
+    if(next?.mark && !boxes.some(b=>b.left<next.left+next.width && next.left<b.left+b.width &&
+        b.top<next.top+next.height && next.top<b.top+b.height)) boxes.push(next);
+  }
+  const marked=mode==='focus'?[]:boxes.filter(b=>b.mark);
+  if(mode!=='crop') return {first,boxes:marked};
+  const x=Math.max(0,Math.min(...boxes.map(b=>b.left))-60);
+  const y=Math.max(0,Math.min(...boxes.map(b=>b.top))-100);
+  return {first,boxes:marked,clip:{x,y,
+    width:Math.min(1280,Math.max(...boxes.map(b=>b.left+b.width))+60)-x,
+    height:Math.min(840,Math.max(...boxes.map(b=>b.top+b.height))+100)-y}};
+}
+
+async function capture(request) {
+  const {url}=request;
   const proxy=await startPublicEgressProxy();
   let runtime;
   try {
     runtime=await launchVisualBrowser(undefined,{proxy:proxy.proxy,timeout:12000});
     const context=await runtime.browser.newContext({viewport:{width:1280,height:840},
-      locale:'en-US',serviceWorkers:'block',acceptDownloads:false,deviceScaleFactor:1});
+      locale:'en-US',serviceWorkers:'block',acceptDownloads:false,deviceScaleFactor:2});
     const page=await context.newPage();
     await context.route('**/*',r=>['media'].includes(r.request().resourceType())?r.abort():r.continue());
     const response=await page.goto(url,{waitUntil:'domcontentloaded',timeout:16000});
@@ -84,23 +111,31 @@ async function capture({url,quote}) {
     const origin=new URL(url), current=new URL(location);
     if (origin.protocol!==current.protocol || origin.host.replace(/^www\./,'')!==current.host.replace(/^www\./,'')
         || current.search || current.username || current.password) return;
+    await page.waitForLoadState('load',{timeout:3500}).catch(()=>{});
+    await page.evaluate(()=>Promise.race([document.fonts.ready.then(()=>true),new Promise(r=>setTimeout(r,1200))]));
     const deadline=Date.now()+11500;
     while(Date.now()<deadline && page.url()===location){
-      const clip=await page.evaluate(locate,quote);
+      const clip=await frame(page,request);
       await new Promise(r=>setTimeout(r,350));
-      if(!clip || JSON.stringify(clip)!==JSON.stringify(await page.evaluate(locate,quote))) continue;
-      const marker=clip.mark ? await page.evaluateHandle(highlight,clip) : null;
+      if(!clip || JSON.stringify(clip)!==JSON.stringify(await frame(page,request))) continue;
+      const markers=[];
       let bytes;
       try {
-        bytes=await page.screenshot({type:'jpeg',quality:90,animations:'disabled',timeout:6000});
+        for(const box of clip.boxes) markers.push(await page.evaluateHandle(highlight,box));
+        // Preserve the 1280x840 layout and render text at native Retina density.
+        // Stay within the existing bridge and storage budget on photo-heavy pages.
+        const options={type:'jpeg',clip:clip.clip,animations:'disabled',timeout:6000};
+        bytes=await page.screenshot({...options,scale:'device',quality:95});
+        if(bytes.length>1500000) bytes=await page.screenshot({...options,scale:'device',quality:85});
+        if(bytes.length>1500000) bytes=await page.screenshot({...options,scale:'css',quality:90});
       } finally {
-        if(marker) {
+        for(const marker of markers) {
           await marker.evaluate(el=>el.remove());
           await marker.dispose();
         }
       }
       if (bytes.length>=1500 && bytes.length<=1500000 && page.url()===location &&
-        JSON.stringify(clip)===JSON.stringify(await page.evaluate(locate,quote))) return bytes;
+        JSON.stringify(clip)===JSON.stringify(await frame(page,request))) return bytes;
     }
   } finally {
     try { await runtime?.close(); } finally { await proxy.close(); }
