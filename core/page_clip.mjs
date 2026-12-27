@@ -46,11 +46,27 @@ function locate(quote) {
   } else node.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
   const r=target.getBoundingClientRect();
   if (r.width<80 || r.height<12 || r.height>640 || r.left < -1 || r.right>innerWidth+1) return null;
-  const mid=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
-  if(!mid || !node.contains(mid) || mid.closest('[aria-modal=true],dialog')) return null;
-  const x=Math.max(0,Math.floor(r.left)-16), y=Math.max(0,Math.floor(r.top+scrollY)-(row?6:55));
-  return {x,y,width:Math.min(innerWidth-x,Math.ceil(r.width)+32),
-    height:Math.min(document.documentElement.scrollHeight-y,Math.ceil(r.height)+(row?12:110))};
+  if (r.top<0 || r.bottom>innerHeight) return null;
+  for (const y of [r.top+5, r.top+r.height/2, r.bottom-5]) {
+    const mid=document.elementFromPoint(r.left+r.width/2,y);
+    if(!mid || !node.contains(mid) || mid.closest('[aria-modal=true],dialog')) return null;
+  }
+  // Show the whole viewport. Mark only a compact, unambiguous piece of evidence.
+  const left=Math.max(2,Math.floor(r.left)-7), top=Math.max(2,Math.floor(r.top)-6);
+  return {left,top,width:Math.min(innerWidth-2,Math.ceil(r.right)+7)-left,
+    height:Math.min(innerHeight-2,Math.ceil(r.bottom)+6)-top,
+    mark:r.height<innerHeight*.42 && node!==document.body && (row!=null ||
+      norm(node.innerText).length<=needle.length*4 || target!==node)};
+}
+
+function highlight(box) {
+  const marker=document.createElement('div');
+  marker.setAttribute('aria-hidden','true');
+  marker.style.cssText='all:initial;display:block;position:fixed;pointer-events:none;z-index:2147483647;'+
+    'box-sizing:border-box;border:3px solid #e22a34;border-radius:7px;box-shadow:0 0 0 1px #fff9;'+
+    `left:${box.left}px;top:${box.top}px;width:${box.width}px;height:${box.height}px`;
+  document.documentElement.appendChild(marker);
+  return marker;
 }
 
 async function capture({url,quote}) {
@@ -58,7 +74,7 @@ async function capture({url,quote}) {
   let runtime;
   try {
     runtime=await launchVisualBrowser(undefined,{proxy:proxy.proxy,timeout:12000});
-    const context=await runtime.browser.newContext({viewport:{width:1440,height:1000},
+    const context=await runtime.browser.newContext({viewport:{width:1280,height:840},
       locale:'en-US',serviceWorkers:'block',acceptDownloads:false,deviceScaleFactor:1});
     const page=await context.newPage();
     await context.route('**/*',r=>['media'].includes(r.request().resourceType())?r.abort():r.continue());
@@ -73,7 +89,16 @@ async function capture({url,quote}) {
       const clip=await page.evaluate(locate,quote);
       await new Promise(r=>setTimeout(r,350));
       if(!clip || JSON.stringify(clip)!==JSON.stringify(await page.evaluate(locate,quote))) continue;
-      const bytes=await page.screenshot({clip,fullPage:true,type:'jpeg',quality:90,animations:'disabled',timeout:6000});
+      const marker=clip.mark ? await page.evaluateHandle(highlight,clip) : null;
+      let bytes;
+      try {
+        bytes=await page.screenshot({type:'jpeg',quality:90,animations:'disabled',timeout:6000});
+      } finally {
+        if(marker) {
+          await marker.evaluate(el=>el.remove());
+          await marker.dispose();
+        }
+      }
       if (bytes.length>=1500 && bytes.length<=1500000 && page.url()===location &&
         JSON.stringify(clip)===JSON.stringify(await page.evaluate(locate,quote))) return bytes;
     }
