@@ -115,7 +115,7 @@ func (s *appServerSession) webSearchScenario(supplement bool) webSearchScenario 
 		return webSearchScenarioResearchSupplement
 	case s.firstVisitSearch():
 		return webSearchScenarioFirstVisit
-	case s.publicResearch(), s.isCompetitorDiscoveryRuntime():
+	case s.publicResearch(), s.isCompetitorDiscoveryRuntime(), s.isIndustryNewsRuntime():
 		return webSearchScenarioResearch
 	default:
 		return webSearchScenarioConversation
@@ -147,8 +147,8 @@ func (s *appServerSession) webSearchToolAvailable() bool {
 	s.runtimeMu.RLock()
 	conversation := strings.TrimSpace(s.runtime.ChatSessionID) != ""
 	s.runtimeMu.RUnlock()
-	// Competitor discovery has no conversation; see competitor_discovery_search.go.
-	if !conversation && !s.isCompetitorDiscoveryRuntime() {
+	// Both discovery tasks run without a conversation.
+	if !conversation && !s.isCompetitorDiscoveryRuntime() && !s.isIndustryNewsRuntime() {
 		return false
 	}
 	if webSearchRelayURL() != "" {

@@ -82,7 +82,7 @@ func webInventoryDynamicTool() map[string]any {
 }
 
 func (s *appServerSession) webInventoryToolAvailable() bool {
-	return s.webReadToolAvailable() && s.webReaderScript("web-inventory.mjs") != ""
+	return !s.isIndustryNewsRuntime() && s.webReadToolAvailable() && s.webReaderScript("web-inventory.mjs") != ""
 }
 
 func webInventoryInput(arguments map[string]any) ([]byte, int, error) {
