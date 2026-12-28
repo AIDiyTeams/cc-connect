@@ -17,3 +17,11 @@ func (s *appServerSession) isCompetitorDiscoveryRuntime() bool {
 	defer s.runtimeMu.RUnlock()
 	return strings.EqualFold(strings.TrimSpace(s.runtime.Scene), competitorDiscoveryScene)
 }
+
+// Industry news runs without a chat session. Its evidence includes an event
+// date, publication date and a quote, so search alone cannot fulfill the task.
+func (s *appServerSession) isIndustryNewsRuntime() bool {
+	s.runtimeMu.RLock()
+	defer s.runtimeMu.RUnlock()
+	return strings.EqualFold(strings.TrimSpace(s.runtime.Scene), "industry_news")
+}

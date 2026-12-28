@@ -69,8 +69,7 @@ func (s *appServerSession) webReaderScript(name string) string {
 	return s.toolScript(name)
 }
 
-// webReadToolAvailable: conversations can read public pages; dedicated analysis
-// workflows keep exactly the tools and budgets they were designed with.
+// Conversations and industry news need the original public page.
 func (s *appServerSession) webReadToolAvailable() bool {
 	if s.isBrandAnalysisRuntime() || s.isUserVoiceArchiveRuntime() || s.isUserVoiceJudgmentRuntime() {
 		return false
@@ -78,7 +77,7 @@ func (s *appServerSession) webReadToolAvailable() bool {
 	s.runtimeMu.RLock()
 	conversation := strings.TrimSpace(s.runtime.ChatSessionID) != ""
 	s.runtimeMu.RUnlock()
-	return conversation && s.webReadScript() != ""
+	return (conversation || s.isIndustryNewsRuntime()) && s.webReadScript() != ""
 }
 
 func webReadEnv() []string {
