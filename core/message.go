@@ -310,6 +310,7 @@ type SessionRuntime struct {
 }
 
 const ToolProfilePublicResearch = "public_research"
+const ToolProfileGithubProject = "github_project"
 
 // ExecutionProfileUnattended is the only ExecutionProfile value; see SessionRuntime.
 const ExecutionProfileUnattended = "unattended"

@@ -77,6 +77,10 @@ func (s *appServerSession) publicResearch() bool {
 // therefore needs the same profile transition check as a live session. Read
 // only the bounded metadata record, never conversation or reasoning content.
 func (s *appServerSession) resumedResearchProfileChanged(threadID, path string) bool {
+	if s.githubProject() {
+		// Always rebind the current product and inspect live receipts on a fresh process.
+		return true
+	}
 	if path == "" && threadID != "" {
 		path = findSessionFile(threadID, s.codexHome)
 	}
@@ -101,6 +105,9 @@ func (s *appServerSession) resumedResearchProfileChanged(threadID, path string) 
 		return s.publicResearch()
 	}
 	base := entry.Payload.BaseInstructions.Text
+	if strings.HasPrefix(base, githubProjectMarker) {
+		return true
+	}
 	// Fenced application threads end their base instructions with the static
 	// sandbox note (shareFencedPromptPrefix). The profile markers precede it;
 	// read them without it, or every resume after a restart looks like a profile
@@ -150,6 +157,10 @@ func (s *appServerSession) applyPublicResearchProfile(params, config map[string]
 	}
 	params["dynamicTools"] = tools
 	s.threadTeamTool.Store(false)
+	restrictToDynamicTools(config)
+}
+
+func restrictToDynamicTools(config map[string]any) {
 	config["skills.include_instructions"] = false
 	config["project_doc_max_bytes"] = 0
 	config["features.shell_tool"] = false
