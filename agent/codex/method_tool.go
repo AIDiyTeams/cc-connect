@@ -59,14 +59,14 @@ func isMethodSend(arguments map[string]any) bool {
 }
 
 // runTeamTool runs one tool call to its result.
-func (s *appServerSession) runTeamTool(callID string, arguments map[string]any) (string, error) {
+func (s *appServerSession) runTeamTool(arguments map[string]any, owner methodTurn) (string, error) {
 	switch {
 	case isMethodSend(arguments):
-		return s.sendToMethod(arguments)
+		return s.sendToMethod(arguments, owner)
 	case arguments["operation"] == "method" && arguments["methodAction"] == "download":
-		return s.downloadFromMethod(arguments)
+		return s.downloadFromMethod(arguments, owner)
 	}
-	call, err := s.prepareTeamCoordination(arguments)
+	call, err := s.prepareTeamCall(arguments, &owner, 0)
 	if err != nil {
 		return "", err
 	}
@@ -74,17 +74,24 @@ func (s *appServerSession) runTeamTool(callID string, arguments map[string]any) 
 }
 
 // sendToMethod plans a run or continue and sends it when no named file is refused.
-func (s *appServerSession) sendToMethod(arguments map[string]any) (string, error) {
+func (s *appServerSession) sendToMethod(arguments map[string]any, owner methodTurn) (string, error) {
+	if _, _, _, err := teamCoordinationRequest(arguments); err != nil {
+		return "", err
+	}
+	if s.ownComputer {
+		// Two helper processes must not both read the old local record, upload
+		// the same files or overwrite an intervening summary-only decision.
+		s.methodSendMu.Lock()
+		defer s.methodSendMu.Unlock()
+		if err := s.checkMethodSend(owner, arguments); err != nil {
+			return "", err
+		}
+	}
 	arguments, err := s.resolveMethodPaths(arguments)
 	if err != nil {
 		return "", err
 	}
-	s.runtimeMu.RLock()
-	taskID := s.runtime.TaskID
-	s.runtimeMu.RUnlock()
-	turnID := s.SteeringTurnID()
-
-	planning, err := s.prepareMethodPlan(arguments)
+	planning, err := s.prepareMethodPlan(arguments, owner)
 	if err != nil {
 		return "", err
 	}
@@ -104,13 +111,7 @@ func (s *appServerSession) sendToMethod(arguments map[string]any) (string, error
 		return "", fmt.Errorf("METHOD_FILE_REFUSED: nothing was sent. %s", limitRunes(strings.Join(reasons, "; "), 1500))
 	}
 	// Planning reads the files, which takes time; the call runs only for the turn that asked.
-	s.runtimeMu.RLock()
-	sameTask := s.runtime.TaskID == taskID
-	s.runtimeMu.RUnlock()
-	if !sameTask || s.SteeringTurnID() != turnID {
-		return "", fmt.Errorf("the turn that asked has ended; nothing was sent")
-	}
-	call, err := s.prepareTeamCoordination(arguments)
+	call, err := s.prepareTeamCall(arguments, &owner, 0)
 	if err != nil {
 		return "", err
 	}
@@ -119,8 +120,8 @@ func (s *appServerSession) sendToMethod(arguments map[string]any) (string, error
 
 // prepareMethodPlan is the same call with the helper's plan action: it reads the
 // named files, sends nothing and says which files it refuses.
-func (s *appServerSession) prepareMethodPlan(arguments map[string]any) (*teamCoordinationCall, error) {
-	call, err := s.prepareTeamCoordination(arguments)
+func (s *appServerSession) prepareMethodPlan(arguments map[string]any, owner methodTurn) (*teamCoordinationCall, error) {
+	call, err := s.prepareTeamCall(arguments, &owner, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -286,8 +287,8 @@ func (s *appServerSession) methodEnv(runtime core.SessionRuntime, send bool) []s
 // helper writes into a private folder the Agent does not know; from there the
 // file is copied through the workspace's own root, so no link the Agent made can
 // lead the copy elsewhere.
-func (s *appServerSession) downloadFromMethod(arguments map[string]any) (string, error) {
-	call, err := s.prepareTeamCoordination(arguments)
+func (s *appServerSession) downloadFromMethod(arguments map[string]any, owner methodTurn) (string, error) {
+	call, err := s.prepareTeamCall(arguments, &owner, 0)
 	if err != nil {
 		return "", err
 	}

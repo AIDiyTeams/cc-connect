@@ -214,6 +214,8 @@ type appServerSession struct {
 	// coordination tool. Resume restores the tools a thread started with, so a
 	// conversation from before the tool cannot gain it; see team_coordination_tool.go.
 	threadTeamTool atomic.Bool
+	methodTools    atomic.Pointer[sessionToolCatalog]
+	methodSendMu   sync.Mutex // One local method record update at a time, across both entry points.
 
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -677,6 +679,7 @@ func (s *appServerSession) initialize() error {
 
 func (s *appServerSession) ensureThread(resumeID string) error {
 	startedAt := time.Now()
+	s.methodTools.Store(nil)
 	if resumeID != "" && resumeID != core.ContinueSession {
 		if err := s.checkSealedThread(resumeID); err != nil {
 			return err
@@ -684,9 +687,15 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 		params := s.threadRequestParams()
 		params["threadId"] = resumeID
 		params["persistExtendedHistory"] = true
+		var rolloutPath string
 		// The instructions say how to reach the team, so they need this first.
-		if s.subscription {
-			s.threadTeamTool.Store(s.resumedThreadHasTeamTool(resumeID, ""))
+		if s.claudePlan != "" {
+			// Claude rebuilds the in-process MCP server from these parameters on resume.
+			s.threadTeamTool.Store(dynamicToolsInclude(params, teamCoordinationToolName))
+			s.offerMethodTools(params)
+		} else if s.subscription {
+			rolloutPath = findSessionFile(resumeID, s.codexHome)
+			s.threadTeamTool.Store(resumedThreadHasTeamTool(rolloutPath))
 		}
 		planText := s.subscriptionInstructionText()
 		if planText != "" {
@@ -700,7 +709,12 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 		if resp.Thread.ID == "" {
 			return fmt.Errorf("codex app-server resume returned empty thread id")
 		}
-		if s.resumedResearchProfileChanged(resp.Thread.ID, resp.Thread.Path) {
+		if resp.Thread.Path != "" {
+			rolloutPath = resp.Thread.Path
+		} else if s.claudePlan == "" && (!s.subscription || resp.Thread.ID != resumeID) {
+			rolloutPath = findSessionFile(resp.Thread.ID, s.codexHome)
+		}
+		if s.resumedResearchProfileChanged("", rolloutPath) {
 			if s.sealed {
 				return fmt.Errorf("codex: a sealed session's tool profile changed")
 			}
@@ -714,7 +728,10 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 		s.threadBrandTools = s.isBrandAnalysisRuntime()
 		s.threadArchiveTools = s.isUserVoiceArchiveRuntime()
 		s.threadVoiceTools = s.isUserVoiceJudgmentRuntime()
-		s.threadTeamTool.Store(s.resumedThreadHasTeamTool(resp.Thread.ID, resp.Thread.Path))
+		if s.claudePlan == "" {
+			s.threadTeamTool.Store(resumedThreadHasTeamTool(rolloutPath))
+			s.restoreMethodTools(rolloutPath)
+		}
 		s.planInstructions.threadOpened(resp.Thread.ID, planText, true)
 		slog.Info("codex app-server thread resumed", "thread_id", resp.Thread.ID)
 		s.emitLifecycle("agent_thread_ready", time.Since(startedAt))
@@ -724,6 +741,7 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	var resp threadStartResponse
 	params := s.threadRequestParams()
 	s.threadTeamTool.Store(dynamicToolsInclude(params, teamCoordinationToolName))
+	s.offerMethodTools(params)
 	planText := s.subscriptionInstructionText()
 	if planText != "" {
 		params["developerInstructions"] = planText
@@ -816,45 +834,12 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 	if s.isUserVoiceJudgmentRuntime() {
 		params["dynamicTools"] = s.userVoiceJudgmentTools()
 	}
-	// Add the image adapter only to ordinary authorized tasks. Dedicated
-	// analysis workflows retain their existing tool sets and permissions.
-	if params["dynamicTools"] == nil && s.imageToolsAvailable() {
-		params["dynamicTools"] = imageDynamicTools()
-	}
-	// Conversations can also ask for several facts on one form card. Appended,
-	// never assigned, so it joins whatever tools the conversation already has.
-	if s.formToolAvailable() && !s.isBrandAnalysisRuntime() && !s.isUserVoiceArchiveRuntime() && !s.isUserVoiceJudgmentRuntime() {
-		tools, _ := params["dynamicTools"].([]map[string]any)
-		params["dynamicTools"] = append(tools, formDynamicTool())
-	}
-	// The same conversations can ask the user for a browser step only they can do; see browser_help_tool.go.
-	if s.browserHelpToolAvailable() {
-		tools, _ := params["dynamicTools"].([]map[string]any)
-		params["dynamicTools"] = append(tools, browserHelpDynamicTool(), userActionDynamicTool(s.localMachine != nil))
-	}
-	// Turns that carry CMO authority coordinate the team; see team_coordination_tool.go.
-	if s.teamCoordinationToolAvailable() {
-		tools, _ := params["dynamicTools"].([]map[string]any)
-		params["dynamicTools"] = append(tools, teamCoordinationDynamicTool())
-	}
-	// Conversations use a browser one typed step at a time; see browser_tool.go.
-	if s.browserToolAvailable() {
-		tools, _ := params["dynamicTools"].([]map[string]any)
-		params["dynamicTools"] = append(tools, browserDynamicTool())
-	}
-	// Conversations read public pages through the platform reader; see web_read_tool.go.
-	if s.webReadToolAvailable() {
-		tools, _ := params["dynamicTools"].([]map[string]any)
-		params["dynamicTools"] = append(tools, s.webReadThreadTool())
-	}
-	if s.webInventoryToolAvailable() {
-		tools, _ := params["dynamicTools"].([]map[string]any)
-		params["dynamicTools"] = append(tools, webInventoryDynamicTool())
-	}
-	// ...and find them through the platform search; see web_search_tool.go.
-	if s.webSearchToolAvailable() {
-		tools, _ := params["dynamicTools"].([]map[string]any)
-		params["dynamicTools"] = append(tools, s.webSearchDynamicTool())
+	// Dedicated workflows keep their own declarations. The research profile
+	// below narrows and customizes search and reading for its own threads.
+	if params["dynamicTools"] == nil && !s.publicResearch() {
+		if tools := conversationTools.schemas(s); len(tools) > 0 {
+			params["dynamicTools"] = tools
+		}
 	}
 	// Application-managed conversations replace the coding-assistant preamble
 	// guidance at the base-instruction level; see public_conversation_base.go.
@@ -1863,13 +1848,15 @@ func (s *appServerSession) handleRequestUserInput(rawID json.RawMessage, paramsR
 }
 
 func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRaw json.RawMessage) {
-	var params struct {
-		CallID    string         `json:"callId"`
-		Tool      string         `json:"tool"`
-		Arguments map[string]any `json:"arguments"`
-	}
+	var params dynamicToolRequest
 	if err := json.Unmarshal(paramsRaw, &params); err != nil {
 		s.writeDynamicToolResponse(rawID, false, "invalid tool arguments")
+		return
+	}
+	// The bridge provides only top-level functions. A namespaced MCP tool
+	// with the same short name cannot claim a dynamic tool's authority.
+	if params.Namespace != "" {
+		s.writeDynamicToolResponse(rawID, false, "tool not available for this task")
 		return
 	}
 	if s.publicResearch() && params.Tool != webSearchToolName && params.Tool != webReadToolName &&
@@ -1892,106 +1879,10 @@ func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRa
 		}()
 		return
 	}
-	if params.Tool == formToolName {
-		if !s.formToolAvailable() {
-			s.writeDynamicToolResponse(rawID, false, "forms are only available in a conversation")
-			return
-		}
-		s.handleFormToolCall(rawID, params.CallID, params.Arguments)
+	if conversationTools.dispatch(s, rawID, params) {
 		return
 	}
-	if params.Tool == userActionToolName {
-		if !s.browserHelpToolAvailable() {
-			s.writeDynamicToolResponse(rawID, false, "user steps require an attended conversation")
-			return
-		}
-		s.handleUserAction(rawID, params.CallID, params.Arguments)
-		return
-	}
-	if params.Tool == browserHelpToolName {
-		if !s.browserHelpToolAvailable() {
-			s.writeDynamicToolResponse(rawID, false, "browser help is only available in a conversation")
-			return
-		}
-		s.handleBrowserHelpToolCall(rawID, params.CallID, params.Arguments)
-		return
-	}
-	if params.Tool == webReadToolName {
-		if !s.webReadToolAvailable() {
-			s.writeDynamicToolResponse(rawID, false, "web page reading is not available for this task")
-			return
-		}
-		go func() {
-			result, err := s.readWebPage(params.Arguments)
-			if err != nil {
-				s.writeDynamicToolResponse(rawID, false, err.Error())
-				return
-			}
-			s.writeDynamicToolResponse(rawID, true, result)
-		}()
-		return
-	}
-	if params.Tool == webInventoryToolName {
-		if !s.webInventoryToolAvailable() {
-			s.writeDynamicToolResponse(rawID, false, "web inventory is not available for this task")
-			return
-		}
-		go func() {
-			result, err := s.readWebInventory(params.Arguments)
-			if err != nil {
-				s.writeDynamicToolResponse(rawID, false, err.Error())
-				return
-			}
-			s.writeDynamicToolResponse(rawID, true, result)
-		}()
-		return
-	}
-	if params.Tool == webSearchToolName {
-		if !s.webSearchToolAvailable() {
-			s.writeDynamicToolResponse(rawID, false, "web search is not available for this task")
-			return
-		}
-		go func() {
-			result, err := s.searchWeb(params.Arguments)
-			if err != nil {
-				s.writeDynamicToolResponse(rawID, false, err.Error())
-				return
-			}
-			s.writeDynamicToolResponse(rawID, true, result)
-		}()
-		return
-	}
-	if params.Tool == browserToolName {
-		s.handleBrowserToolCall(rawID, params.CallID, params.Arguments)
-		return
-	}
-	if params.Tool == teamCoordinationToolName {
-		go func() {
-			result, err := s.runTeamTool(params.CallID, params.Arguments)
-			if err != nil {
-				s.writeDynamicToolResponse(rawID, false, err.Error())
-				return
-			}
-			s.writeDynamicToolResponse(rawID, true, result)
-		}()
-		return
-	}
-	if params.Tool == "tomako_generate_image" || params.Tool == "tomako_image_status" {
-		cmd, cancel, cleanup, err := s.prepareImageTool(params.Tool, params.Arguments)
-		if err != nil {
-			s.writeDynamicToolResponse(rawID, false, err.Error())
-			return
-		}
-		go func() {
-			defer cancel()
-			defer cleanup()
-			result, err := runImageToolCommand(cmd)
-			if err != nil {
-				s.writeDynamicToolResponse(rawID, false, err.Error())
-				return
-			}
-			s.writeDynamicToolResponse(rawID, true, result)
-		}()
+	if methods := s.methodTools.Load(); methods != nil && methods.dispatch(s, rawID, params) {
 		return
 	}
 

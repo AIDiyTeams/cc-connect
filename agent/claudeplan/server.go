@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"os"
 	"os/exec"
@@ -34,6 +35,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/BurntSushi/toml"
 )
 
 // ServerName is the MCP server claude sees Tomako's tools under.
@@ -49,7 +52,7 @@ var disallowedTools = []string{
 type options struct {
 	claude string
 	own    bool
-	mcp    map[string]map[string]any // from `-c mcp_servers.<name>.<key>=<toml>`
+	mcp    map[string]map[string]any // -c mcp_servers.<name>=<table> or per-field overrides
 	model  string
 	effort string // claude --effort: one of the levels its model list offers; empty = claude's default
 	limits string // file the plan's latest usage readings go to (limits.go)
@@ -96,7 +99,7 @@ func parseArgs(args []string) (options, error) {
 }
 
 // applyOverride keeps the overrides that mean something to claude: the model,
-// its effort and the MCP servers the desktop app declares (mcp_servers.<name>.<key>).
+// its effort and the MCP servers the desktop app declares.
 func (o *options) applyOverride(kv string) {
 	key, raw, ok := strings.Cut(kv, "=")
 	if !ok {
@@ -118,14 +121,21 @@ func (o *options) applyOverride(kv string) {
 	if !found {
 		return
 	}
-	name, field, ok := strings.Cut(rest, ".")
-	if !ok || name == "" || name == ServerName {
+	name, field, hasField := strings.Cut(rest, ".")
+	if name == "" || name == ServerName {
 		return
 	}
 	server := o.mcp[name]
 	if server == nil {
 		server = map[string]any{}
 		o.mcp[name] = server
+	}
+	if !hasField {
+		// Codex's ownHomeArgs sends one complete table per server.
+		if table, ok := value.(map[string]any); ok {
+			maps.Copy(server, table)
+		}
+		return
 	}
 	if env, found := strings.CutPrefix(field, "env."); found {
 		envs, _ := server["env"].(map[string]any)
@@ -139,61 +149,16 @@ func (o *options) applyOverride(kv string) {
 	server[field] = value
 }
 
-// tomlValue reads the TOML literals the bridge writes: strings, booleans,
-// numbers, string arrays and inline tables of strings.
+// Decode the same TOML as the bridge, keeping older JSON field overrides.
 func tomlValue(raw string) (any, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, false
+	var values map[string]any
+	if _, err := toml.Decode("value = "+raw, &values); err == nil && len(values) == 1 {
+		v, ok := values["value"]
+		return v, ok
 	}
 	var v any
-	if json.Unmarshal([]byte(raw), &v) == nil {
-		return v, true
-	}
-	if strings.HasPrefix(raw, "{") && strings.HasSuffix(raw, "}") {
-		table := map[string]any{}
-		body := strings.TrimSpace(raw[1 : len(raw)-1])
-		for _, part := range splitTopLevel(body) {
-			k, val, ok := strings.Cut(part, "=")
-			if !ok {
-				return nil, false
-			}
-			parsed, ok := tomlValue(val)
-			if !ok {
-				return nil, false
-			}
-			table[strings.Trim(strings.TrimSpace(k), `"`)] = parsed
-		}
-		return table, true
-	}
-	if strings.HasPrefix(raw, "'") && strings.HasSuffix(raw, "'") && len(raw) >= 2 {
-		return raw[1 : len(raw)-1], true
-	}
-	return nil, false
-}
-
-func splitTopLevel(s string) []string {
-	var parts []string
-	depth, quoted, start := 0, false, 0
-	for i := 0; i < len(s); i++ {
-		switch c := s[i]; {
-		case c == '\\' && quoted:
-			i++
-		case c == '"':
-			quoted = !quoted
-		case !quoted && (c == '[' || c == '{'):
-			depth++
-		case !quoted && (c == ']' || c == '}'):
-			depth--
-		case !quoted && depth == 0 && c == ',':
-			parts = append(parts, s[start:i])
-			start = i + 1
-		}
-	}
-	if strings.TrimSpace(s[start:]) != "" {
-		parts = append(parts, s[start:])
-	}
-	return parts
+	err := json.Unmarshal([]byte(raw), &v)
+	return v, err == nil
 }
 
 type tool struct {
@@ -528,6 +493,9 @@ func withScratch(env []string, scratch string) []string {
 func (s *server) mcpConfig() string {
 	servers := map[string]any{ServerName: map[string]any{"type": "sdk", "name": ServerName}}
 	for name, server := range s.opts.mcp {
+		if enabled, set := server["enabled"]; name == ServerName || (set && enabled != true) {
+			continue
+		}
 		if command, _ := server["command"].(string); command != "" {
 			entry := map[string]any{"type": "stdio", "command": command}
 			if args, ok := server["args"].([]any); ok {

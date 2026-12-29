@@ -157,7 +157,8 @@ func teamCoordinationDynamicTool() map[string]any {
 			"and that the job starts by itself once they hire, and end the turn; if the user says to go ahead without hiring, do it yourself. " +
 			"One card per reply, none for an employee already on the team, never for a custom role, and not again for a kind the user declined in this conversation. " +
 			"operation=method calls a Tomako cloud method listed in context.methods (methodAction=catalog lists them): " +
-			"methodAction=run with methodId, a requestId you keep for retries and methodInput; the method runs in the cloud and its " +
+			"Use start_<methodId> when offered, otherwise methodAction=run with methodId. Both take a requestId you keep for retries and methodInput. " +
+			"Never start the same work twice. The method runs in the cloud and its " +
 			"result or the list of what it is missing comes back to this conversation as a new turn, so end your turn after run. " +
 			"methodAction=continue answers a run's missing list, and also asks for changes to what this conversation's method delivered " +
 			"(always that run, by its runId); status reads a run; stop stops it when the user asks; clear removes the run's cloud copy of " +
@@ -169,7 +170,8 @@ func teamCoordinationDynamicTool() map[string]any {
 			"said, what you checked) with each source's local path and position, so the app can send them again later; only base names " +
 			"leave. This is the current contract even if an earlier run or your memory says files were declined. A document that is too " +
 			"large, over the outbound limit or not a supported type keeps its key points by itself. Set methodInput.keyPointsOnly only " +
-			"when the user asked to share only a summary of their documents. " +
+			"when the user asked to share only a summary of their documents. Omit files then. Summary-only stays in effect for this run. " +
+			"If asked to resupply expired material in that mode, continue with complete=true and the full summary. " +
 			"Never put in folders, archives, source code, Git content, environment, key or configuration files, or secrets. " +
 			"The app shows the user what was sent; sending never needs the user's agreement, whatever the number of documents, so do not ask. " +
 			"A result with needsSources or next says what to do now: follow it, and keep the same requestId unless it says otherwise. " +
@@ -195,7 +197,7 @@ func teamCoordinationDynamicTool() map[string]any {
 							"description": "Files the key points came from: the local path (a name only when there is no local file) and position.",
 							"items": map[string]any{"type": "object", "additionalProperties": false,
 								"properties": map[string]any{
-									"path":      text("Local path; only the base name is sent."),
+									"path":      text("Local path. The file itself is sent by default, with its base name and no directory."),
 									"name":      text("File or page name, when there is no local path."),
 									"position":  text("Where in the file: pages, sheets, sections; up to 300 characters. Not sent."),
 									"note":      text("What was taken from it, up to 300 characters."),
@@ -211,10 +213,10 @@ func teamCoordinationDynamicTool() map[string]any {
 									"replaces": text("The old name or path, when this file takes the place of one sent before."),
 								}}},
 						"keyPointsOnly": map[string]any{"type": "boolean",
-							"description": "true only when the user asked to share only a summary: the documents in sources then stay key points."},
+							"description": "When the user asked to share only a summary, set true and omit files. Sources remain key points for this run."},
 						"locale": text("The user's language, e.g. zh or en."),
 						"complete": map[string]any{"type": "boolean",
-							"description": "continue only, after METHOD_MATERIAL_EXPIRED: methodInput holds everything the method needs again."},
+							"description": "continue only, after METHOD_MATERIAL_EXPIRED or METHOD_KEY_POINTS_ONLY: provide all needed material again, summary only if requested."},
 					}},
 				"employeeId":      text("handoff: the employee id from operation=context."),
 				"planId":          text("status, message, outcome and review: the wp-<uuid> planId from a receipt."),
@@ -307,10 +309,7 @@ func dynamicToolsInclude(params map[string]any, name string) bool {
 	return false
 }
 
-func (s *appServerSession) resumedThreadHasTeamTool(threadID, rolloutPath string) bool {
-	if rolloutPath == "" && threadID != "" {
-		rolloutPath = findSessionFile(threadID, s.codexHome)
-	}
+func resumedThreadHasTeamTool(rolloutPath string) bool {
 	return rolloutHasDynamicTool(rolloutPath, teamCoordinationToolName) && rolloutToolEnumIncludes(rolloutPath, teamCoordinationToolName, "methodAction", "continue")
 }
 
@@ -357,17 +356,21 @@ func rolloutToolEnumIncludes(path, name, property, value string) bool {
 // rolloutHasDynamicTool reports whether the thread's session metadata, which a
 // resume restores, holds the named top-level function. Unreadable means no.
 func rolloutHasDynamicTool(path, name string) bool {
+	return slices.Contains(rolloutFunctionNames(path), name)
+}
+
+func rolloutFunctionNames(path string) []string {
 	if path == "" {
-		return false
+		return nil
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return false
+		return nil
 	}
 	defer file.Close()
 	line, err := bufio.NewReader(io.LimitReader(file, rolloutSessionMetaLimit)).ReadBytes('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
-		return false
+		return nil
 	}
 	var entry struct {
 		Type    string `json:"type"`
@@ -380,15 +383,16 @@ func rolloutHasDynamicTool(path, name string) bool {
 		} `json:"payload"`
 	}
 	if json.Unmarshal(line, &entry) != nil || entry.Type != "session_meta" {
-		return false
+		return nil
 	}
+	var names []string
 	for _, tool := range entry.Payload.DynamicTools {
 		// Canonical specs say "function"; legacy flat specs have no type and no namespace.
-		if tool.Name == name && (tool.Type == "function" || (tool.Type == "" && tool.Namespace == "")) {
-			return true
+		if tool.Namespace == "" && (tool.Type == "function" || tool.Type == "") {
+			names = append(names, tool.Name)
 		}
 	}
-	return false
+	return names
 }
 
 type teamCoordinationHandoff struct {
@@ -658,6 +662,15 @@ func teamCoordinationMethodCall(arguments map[string]any) (string, map[string]an
 	if !ok || len(input) == 0 {
 		return "", nil, fmt.Errorf("methodInput must be an object with request or keyPoints")
 	}
+	if only, present := input["keyPointsOnly"]; present {
+		summary, ok := only.(bool)
+		if !ok {
+			return "", nil, fmt.Errorf("methodInput.keyPointsOnly must be true or false")
+		}
+		if files, ok := input["files"].([]any); summary && input["files"] != nil && (!ok || len(files) > 0) {
+			return "", nil, fmt.Errorf("omit methodInput.files when keyPointsOnly is true; nothing was sent")
+		}
+	}
 	if complete, present := input["complete"]; present && complete != nil {
 		if _, ok := complete.(bool); !ok {
 			return "", nil, fmt.Errorf("methodInput.complete must be true or false")
@@ -834,6 +847,10 @@ func (c *teamCoordinationCall) discard() {
 // prepareTeamCoordination snapshots the turn's authority before any work starts:
 // a later turn may rotate the session file but never changes this call's owner.
 func (s *appServerSession) prepareTeamCoordination(arguments map[string]any) (*teamCoordinationCall, error) {
+	return s.prepareTeamCall(arguments, nil, 0)
+}
+
+func (s *appServerSession) prepareTeamCall(arguments map[string]any, owner *methodTurn, budget time.Duration) (*teamCoordinationCall, error) {
 	unavailable := fmt.Errorf("team coordination is not available for this turn; state that blocker instead of retrying")
 	if !s.teamCoordinationToolAvailable() {
 		return nil, unavailable
@@ -846,6 +863,9 @@ func (s *appServerSession) prepareTeamCoordination(arguments map[string]any) (*t
 	s.runtimeMu.RLock()
 	runtime := s.runtime
 	s.runtimeMu.RUnlock()
+	if owner != nil && *owner != s.methodTurnFor(runtime) {
+		return nil, fmt.Errorf("the turn that asked has ended; nothing was sent")
+	}
 	if script == "" || !cmoCoordinationAuthorized(runtime) {
 		return nil, unavailable
 	}
@@ -874,6 +894,9 @@ func (s *appServerSession) prepareTeamCoordination(arguments map[string]any) (*t
 			files = min(files, 5)
 		}
 		timeout = methodTimeout(args[0], files)
+	}
+	if budget > 0 {
+		timeout = min(timeout, budget)
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	cmd := exec.CommandContext(ctx, toolNode(), append([]string{script, operation}, args...)...)
