@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -139,6 +140,49 @@ func (b *bridge) until(stop func(map[string]any) bool, answer func(map[string]an
 		case <-deadline:
 			b.t.Fatalf("timed out; read %s", mustJSON(seen))
 		}
+	}
+}
+
+func TestClaudePlanMCPConfigAcceptsOwnHomeArgs(t *testing.T) {
+	// ownHomeArgs serializes each desktop server as one inline TOML table,
+	// including paths with spaces and a nested environment table.
+	opts, err := parseArgs([]string{"--claude", "/app/claude",
+		"-c", `mcp_servers.tomako_desktop_browser={args = ["/app/browser-mcp.mjs"], command = "/Applications/Tomako Dev.app/Contents/MacOS/Tomako", default_tools_approval_mode = "approve", env = {ELECTRON_RUN_AS_NODE = "1", TOMAKO_BROWSER_SOCKET = "/tmp/Browser, Dev/socket=a"}, startup_timeout_sec = 20, tool_timeout_sec = 90}`,
+		"-c", `mcp_servers.tomako_desktop_computer={args = ["/app/computer-mcp.mjs"], command = "/app/node", enabled = true, env = {ELECTRON_RUN_AS_NODE = "1"}}`,
+		"-c", `mcp_servers.tomako_desktop_computer.env.TOMAKO_STEP_SHOTS_DIR="/tmp/step shots"`,
+		"-c", `mcp_servers.legacy.url="https://example.org/mcp"`,
+		"-c", `mcp_servers.tomako={command = "/invalid"}`,
+		"-c", `mcp_servers.tomako.url="https://invalid.example"`,
+		"-c", `mcp_servers.off={command = "/invalid", enabled = false}`,
+		"-c", `mcp_servers.off.args=["--ignored"]`,
+		"-c", `mcp_servers.disabled.url="https://invalid.example"`,
+		"-c", `mcp_servers.disabled.enabled=false`,
+		"-c", `mcp_servers.invalid={command = "/invalid", enabled = "false"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Servers map[string]map[string]any `json:"mcpServers"`
+	}
+	if err := json.Unmarshal([]byte(newServer(opts, io.Discard).mcpConfig()), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]map[string]any{
+		ServerName: {"type": "sdk", "name": ServerName},
+		"tomako_desktop_browser": {
+			"type": "stdio", "command": "/Applications/Tomako Dev.app/Contents/MacOS/Tomako",
+			"args": []any{"/app/browser-mcp.mjs"},
+			"env":  map[string]any{"ELECTRON_RUN_AS_NODE": "1", "TOMAKO_BROWSER_SOCKET": "/tmp/Browser, Dev/socket=a"},
+		},
+		"tomako_desktop_computer": {
+			"type": "stdio", "command": "/app/node", "args": []any{"/app/computer-mcp.mjs"},
+			"env": map[string]any{"ELECTRON_RUN_AS_NODE": "1", "TOMAKO_STEP_SHOTS_DIR": "/tmp/step shots"},
+		},
+		"legacy": {"type": "http", "url": "https://example.org/mcp"},
+	}
+	if !reflect.DeepEqual(cfg.Servers, want) {
+		t.Fatalf("Claude MCP servers = %#v, want %#v", cfg.Servers, want)
 	}
 }
 
