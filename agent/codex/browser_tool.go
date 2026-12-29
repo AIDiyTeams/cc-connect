@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -32,6 +33,8 @@ var browserToolTimeout = 120 * time.Second
 const (
 	browserToolOutputLimit = 64 * 1024
 	browserToolImageLimit  = 6 * 1024 * 1024
+	// Match the browser helper and BrowserAction, both of which count UTF-16 code units.
+	browserFillLimit = 32000
 )
 
 var browserToolActions = []string{"tabs", "open", "status", "read", "click", "fill", "select", "check", "press", "scroll", "media",
@@ -63,7 +66,7 @@ func browserDynamicTool() map[string]any {
 				"tab":                    str("open: a local tab id from tabs to take over. tab: a cloud target id from tabs(path=cloud)."),
 				"url":                    str("open (new tab) or navigate: an https address."),
 				"ref":                    str("The number of a control from the latest page, e.g. \"42\" or \"3@1\"."),
-				"text":                   str("fill: the text to enter."),
+				"text":                   str(fmt.Sprintf("fill replaces the entire field. Send the full value once (up to %d UTF-16 code units).", browserFillLimit)),
 				"option":                 str("select: option text/value. media: pause, seek, transcript. tab: select, close or new."),
 				"checked":                map[string]any{"type": "boolean", "description": "check: true to tick, false to clear."},
 				"key":                    map[string]any{"type": "string", "enum": []string{"Enter", "Tab", "Escape", "Backspace", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"}},
@@ -140,7 +143,16 @@ func browserToolInput(arguments map[string]any) ([]byte, error) {
 			}
 		}
 		if text, ok := value.(string); ok && len(text) > 8000 {
-			return nil, fmt.Errorf("%s is too long", key)
+			if action != "fill" || key != "text" {
+				return nil, fmt.Errorf("%s is too long", key)
+			}
+			units := 0
+			for _, r := range text {
+				units += utf16.RuneLen(r)
+				if units > browserFillLimit {
+					return nil, fmt.Errorf("fill replaces the entire field and accepts at most %d UTF-16 code units; nothing was entered", browserFillLimit)
+				}
+			}
 		}
 		clean[key] = value
 	}

@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,12 +61,27 @@ func TestBrowserToolInputKeepsTheSchemaShape(t *testing.T) {
 	if _, err := browserToolInput(map[string]any{"action": "click", "ref": "4", "script": "alert(1)"}); err == nil {
 		t.Fatal("an unknown field is refused before Node starts")
 	}
-	if _, err := browserToolInput(map[string]any{"action": "fill", "ref": "4", "text": strings.Repeat("x", 9000)}); err == nil {
+	if _, err := browserToolInput(map[string]any{"action": "open", "url": strings.Repeat("x", 9000)}); err == nil {
 		t.Fatal("an oversized value is refused")
 	}
 	body, err := browserToolInput(map[string]any{"action": "open", "tab": "1853163903", "url": nil})
 	if err != nil || string(body) != `{"action":"open","tab":"1853163903"}` {
 		t.Fatalf("got %s, %v", body, err)
+	}
+}
+
+func TestBrowserToolFillMatchesBrowserStringLimit(t *testing.T) {
+	for _, value := range []string{strings.Repeat("a", 17697), strings.Repeat("文", 32000), strings.Repeat("🌱", 16000)} {
+		body, err := browserToolInput(map[string]any{"action": "fill", "ref": "4", "text": value})
+		var decoded map[string]string
+		if err != nil || json.Unmarshal(body, &decoded) != nil || decoded["text"] != value {
+			t.Fatalf("fill lost data (%d bytes): %v", len(value), err)
+		}
+	}
+	for _, value := range []string{strings.Repeat("a", 32001), strings.Repeat("🌱", 16000) + "x"} {
+		if _, err := browserToolInput(map[string]any{"action": "fill", "ref": "4", "text": value}); err == nil || !strings.Contains(err.Error(), "32000") {
+			t.Fatalf("expected an actionable size error, got %v", err)
+		}
 	}
 }
 
