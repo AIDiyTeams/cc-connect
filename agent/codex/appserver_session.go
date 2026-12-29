@@ -889,6 +889,9 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 		config["sandbox_workspace_write.writable_roots"] = roots
 	}
 	s.applyPublicResearchProfile(params, config)
+	if s.githubProject() {
+		s.applyGithubProfile(params, config)
+	}
 	s.shareFencedPromptPrefix(params, config)
 	return params
 }
@@ -1118,7 +1121,7 @@ func (s *appServerSession) localWritableRoots() []string {
 // session only. turn/start repeats the model on every turn, so concurrent
 // sessions never depend on the Agent's process-wide provider switcher.
 func (s *appServerSession) SetSessionRuntime(runtime core.SessionRuntime) error {
-	if runtime.ToolProfile != "" && runtime.ToolProfile != core.ToolProfilePublicResearch {
+	if runtime.ToolProfile != "" && runtime.ToolProfile != core.ToolProfilePublicResearch && runtime.ToolProfile != core.ToolProfileGithubProject {
 		return fmt.Errorf("codex: unsupported tool profile")
 	}
 	if runtime.ToolProfile != "" && (runtime.ChatSessionID == "" || runtime.DeveloperInstructions == "") {
@@ -1317,11 +1320,11 @@ func (s *appServerSession) SupportsDeveloperInstructions() bool { return true }
 const defaultModePrefix = "You are in Default mode. The following current application instructions replace earlier application instructions in this collaboration-mode block and remain in effect until replaced by later collaboration instructions.\n\n"
 
 func (s *appServerSession) turnDeveloperInstructions() map[string]any {
-	workbenchReply := !s.publicResearch() && !s.isBrandAnalysisRuntime() && !s.isUserVoiceArchiveRuntime() && !s.isUserVoiceJudgmentRuntime()
+	workbenchReply := !s.githubProject() && !s.publicResearch() && !s.isBrandAnalysisRuntime() && !s.isUserVoiceArchiveRuntime() && !s.isUserVoiceJudgmentRuntime()
 	s.runtimeMu.RLock()
 	defer s.runtimeMu.RUnlock()
 	local := ""
-	if s.runtime.ToolProfile != core.ToolProfilePublicResearch {
+	if s.runtime.ToolProfile == "" {
 		workingDir := ""
 		if dir, err := resolveWorkingDir(s.localMachine, s.localProjectDirs, s.runtime.WorkingDir, s.workDir); err == nil && dir != s.workDir {
 			workingDir = dir
@@ -1346,7 +1349,7 @@ func (s *appServerSession) turnDeveloperInstructions() map[string]any {
 	if local != "" {
 		policy = strings.TrimRight(local+"\n\n"+policy, "\n")
 	}
-	if s.runtime.ToolProfile != core.ToolProfilePublicResearch && imageRuntimeAuthorized(s.runtime) {
+	if s.runtime.ToolProfile == "" && imageRuntimeAuthorized(s.runtime) {
 		policy = imageFramingInstructions + "\n\n" + imageSchedulingInstructions + "\n\n" + policy
 	}
 	if s.runtime.ToolProfile != core.ToolProfilePublicResearch && s.runtime.CmoAPI != "" && !s.threadTeamTool.Load() {
@@ -1857,6 +1860,17 @@ func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRa
 	// with the same short name cannot claim a dynamic tool's authority.
 	if params.Namespace != "" {
 		s.writeDynamicToolResponse(rawID, false, "tool not available for this task")
+		return
+	}
+	if s.githubProject() || params.Tool == githubProjectTool {
+		if params.Tool != githubProjectTool || !s.githubProject() {
+			s.writeDynamicToolResponse(rawID, false, "tool is not available in this conversation")
+			return
+		}
+		go func() {
+			result, ok := s.runGithubProject(params.Arguments)
+			s.writeDynamicToolResponse(rawID, ok, result)
+		}()
 		return
 	}
 	if s.publicResearch() && params.Tool != webSearchToolName && params.Tool != webReadToolName &&
