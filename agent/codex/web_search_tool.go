@@ -209,13 +209,16 @@ func (s *appServerSession) searchWeb(arguments map[string]any) (string, error) {
 		return "", err
 	}
 	if response == nil {
+		if note := s.researchRemaining(); note != "" {
+			return "[Web search results]\nQuery: " + query + "\nNo results." + note, nil
+		}
 		return "[Web search results]\nQuery: " + query + "\nNo results. Try other words, a broader query, or the language the sources are written in.", nil
 	}
 	results := formatWebSearchResults(query, provider, response)
 	if readTop > 0 {
 		results += "\n\n" + s.readSearchResults(response.Items, readTop)
 	}
-	return results, nil
+	return results + s.researchRemaining(), nil
 }
 
 // lookupWeb is the single entry for every platform web search: it picks the
@@ -253,6 +256,9 @@ type webSearchLookup struct {
 // runWebSearch implements lookupWeb for every entry.
 func (s *appServerSession) runWebSearch(entry, query string, limit int, supplement bool) (webSearchLookup, error) {
 	if relay := webSearchRelayURL(); relay != "" {
+		if err := s.takeResearchSearch(); err != nil {
+			return webSearchLookup{}, err
+		}
 		return s.relayWebSearch(relay, entry, query, limit)
 	}
 	return s.searchProviders(entry, query, limit, supplement)
@@ -301,6 +307,9 @@ func (s *appServerSession) searchProviders(entry, query string, limit int, suppl
 	var failures []string
 	answered := false
 	for index, provider := range accepted {
+		if err := s.takeResearchSearch(); err != nil {
+			return webSearchLookup{}, err
+		}
 		started := time.Now()
 		response, err := s.webSearchAttempt(config, provider, query, limit)
 		if s.ctx.Err() != nil {
