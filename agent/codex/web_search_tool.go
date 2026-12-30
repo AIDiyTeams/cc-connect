@@ -288,6 +288,10 @@ func (s *appServerSession) searchProviders(entry, query string, limit int, suppl
 		return webSearchLookup{}, fmt.Errorf("query must be at most %d characters; write a shorter, focused query", webSearchQueryLimit(chain[0]))
 	}
 	key := strings.Join(accepted, ",") + ":" + webSearchCacheKey(query, limit)
+	trial := s.firstVisitTrial(supplement)
+	if trial != nil {
+		key = "first-visit-trial:" + trial.scope + ":" + webSearchCacheKey(query, limit)
+	}
 	if entry, ok := cachedWebSearch(key, time.Now()); ok && !supplement {
 		response := entry.response
 		response.Metadata.LatencyMs = 0
@@ -303,6 +307,9 @@ func (s *appServerSession) searchProviders(entry, query string, limit int, suppl
 		return webSearchLookup{}, s.ctx.Err()
 	}
 
+	if trial != nil {
+		return s.runFirstVisitTrial(trial, entry, scenario, query, limit, key)
+	}
 	searchID := newWebSearchID()
 	var failures []string
 	answered := false
