@@ -453,6 +453,18 @@ func TestRefreshContextUsageFromRollout_UsesLastTokenCount(t *testing.T) {
 	}
 }
 
+// The reader polls for the file while the fake CLI is running. Publish the
+// complete vector atomically so a slow writer cannot expose a partial argument.
+const captureArgsShell = `#!/bin/sh
+set -e
+printf '%s\n' "$@" > "$CODEX_ARGS_FILE.tmp"
+mv "$CODEX_ARGS_FILE.tmp" "$CODEX_ARGS_FILE"
+`
+const captureArgsPowerShell = `
+[IO.File]::WriteAllLines("$env:CODEX_ARGS_FILE.tmp", (fakeCodexArgs))
+[IO.File]::Move("$env:CODEX_ARGS_FILE.tmp", $env:CODEX_ARGS_FILE)
+`
+
 func TestSend_WithImages_PassesImageArgsAndDefaultPrompt(t *testing.T) {
 	workDir := t.TempDir()
 	binDir := filepath.Join(workDir, "bin")
@@ -461,13 +473,10 @@ func TestSend_WithImages_PassesImageArgsAndDefaultPrompt(t *testing.T) {
 	}
 
 	argsFile := filepath.Join(workDir, "args.txt")
-	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$@\" > \"$CODEX_ARGS_FILE\"\n" +
+	script := captureArgsShell +
 		"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}'\n" +
 		"printf '%s\\n' '{\"type\":\"turn.completed\"}'\n"
-	powershellScript := `
-[IO.File]::WriteAllLines($env:CODEX_ARGS_FILE, (fakeCodexArgs))
-[Console]::Out.WriteLine('{"type":"thread.started","thread_id":"thread-1"}')
+	powershellScript := captureArgsPowerShell + `[Console]::Out.WriteLine('{"type":"thread.started","thread_id":"thread-1"}')
 [Console]::Out.WriteLine('{"type":"turn.completed"}')
 `
 	writeFakeCodexScript(t, binDir, script, powershellScript)
@@ -524,12 +533,9 @@ func TestSend_ResumeWithImages_PlacesSessionBeforeImageFlags(t *testing.T) {
 	}
 
 	argsFile := filepath.Join(workDir, "args.txt")
-	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$@\" > \"$CODEX_ARGS_FILE\"\n" +
+	script := captureArgsShell +
 		"printf '%s\\n' '{\"type\":\"turn.completed\"}'\n"
-	powershellScript := `
-[IO.File]::WriteAllLines($env:CODEX_ARGS_FILE, (fakeCodexArgs))
-[Console]::Out.WriteLine('{"type":"turn.completed"}')
+	powershellScript := captureArgsPowerShell + `[Console]::Out.WriteLine('{"type":"turn.completed"}')
 `
 	writeFakeCodexScript(t, binDir, script, powershellScript)
 
@@ -572,14 +578,11 @@ func TestSend_UsesStdinForMultilinePrompt(t *testing.T) {
 
 	argsFile := filepath.Join(workDir, "args.txt")
 	stdinFile := filepath.Join(workDir, "stdin.txt")
-	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$@\" > \"$CODEX_ARGS_FILE\"\n" +
+	script := captureArgsShell +
 		"cat > \"$CODEX_STDIN_FILE\"\n" +
 		"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-stdin\"}'\n" +
 		"printf '%s\\n' '{\"type\":\"turn.completed\"}'\n"
-	powershellScript := `
-[IO.File]::WriteAllLines($env:CODEX_ARGS_FILE, (fakeCodexArgs))
-[IO.File]::WriteAllText($env:CODEX_STDIN_FILE, [Console]::In.ReadToEnd())
+	powershellScript := captureArgsPowerShell + `[IO.File]::WriteAllText($env:CODEX_STDIN_FILE, [Console]::In.ReadToEnd())
 [Console]::Out.WriteLine('{"type":"thread.started","thread_id":"thread-stdin"}')
 [Console]::Out.WriteLine('{"type":"turn.completed"}')
 `

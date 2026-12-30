@@ -26,7 +26,7 @@ Codex 图片工具按工作依赖选择 `waitForResult`，不按图片数量强�
 
 ### Native constrained output (optional runtime capability)
 
-Successful `register_ack` responses advertise `runtime_capabilities: ["output_schema_v1", "turn_budget_v1"]`.
+Successful `register_ack` responses advertise a `runtime_capabilities` array. Check each required value independently, including `output_schema_v1` and `turn_budget_v1`.
 
 Application-managed public research can supply `runtime.tool_profile="public_research"`. Within that profile, Portal sets `first_visit_search=true` only for compact onboarding research. This selects DeepSeek public search and exposes an optional task-scoped secondary search for missing evidence.
 The profile is recorded in the thread's base-instruction metadata. Entering or leaving it starts a new thread even after an app-server restart, because Codex resumes the original dynamic tools. Research-to-review resumes retain the same evidence history; ordinary execution uses the current Portal conversation context and its full tool scope.
@@ -56,7 +56,25 @@ The authenticated adapter can also supply `runtime.turn_budget_seconds` with
 `turn_budget_v1`: 1–3600 seconds selects that turn's bounded wall-clock budget;
 0 or omission keeps the engine default. Invalid budgets fail before Agent.Send.
 It is replaced on every queued or foreground turn and does not alter ordinary
-chat defaults. Adapters requiring this budget must refuse an older Bridge.
+chat defaults. Startup admission, process initialization and deferred thread opening
+consume the same turn budget as inference. The Bridge computes its deadline locally.
+Adapters requiring this budget must refuse an older Bridge.
+
+### Startup priority and process sharing
+
+If the connection advertises `turn_priority_v1`, the authenticated adapter
+may set `runtime.scheduling_class` to `interactive` for a person waiting,
+`deadline` for time-sensitive automated work, or `background` for other
+scheduled work. Missing and unknown values receive interactive priority.
+
+Priority applies to process creation and thread initialization. It leaves funding,
+permissions, approval requirements and ordering within a conversation unchanged.
+Employee replies follow the usual conversation and tool rules. A manual draft can
+be both `interactive` and `execution_profile="unattended"`.
+
+For an eligible background `public_research` brief the server may share a local
+stdio process. Credentials, output schemas, approvals, usage and events remain
+bound to the calling thread and turn. This does not change the wire format.
 
 The Bridge Protocol allows **external platform adapters** written in any programming language to connect to cc-connect at runtime via WebSocket. This eliminates the requirement to write Go code and recompile the binary for every new platform integration.
 
@@ -380,7 +398,7 @@ Sent on final `reply` / `reply_stream(done=true)` instead of appending italic ma
 | `model` | Model id (diagnostic; Studio UI hides it). |
 | `effort` | Reasoning effort (e.g. `medium`). |
 | `workdir` | Workspace path (diagnostic; Studio shows `session_name` instead). |
-| `session_name` | Human-readable session title (Codex summary / custom name). |
+| `session_name` | Optional cached title. Omitted for isolated sessions, cache misses and lock contention. Preserve the existing title when absent. |
 | `text` | Original footer string (fallback for display). |
 
 #### `preview_start`

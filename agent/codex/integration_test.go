@@ -28,8 +28,8 @@ func TestIntegration_CodexProviderFlow(t *testing.T) {
 	home := filepath.Join(t.TempDir(), ".codex")
 
 	// Step 1: write config.toml via our function
-	err := ensureCodexProviderConfig(home, "shengsuanyun-codex",
-		"https://router.shengsuanyun.com/api/v1", "responses", nil)
+	err := ensureCodexProviderConfig(home, "", newProviderOverride("shengsuanyun-codex",
+		"https://router.shengsuanyun.com/api/v1", "responses", nil, providerEnvAuth))
 	if err != nil {
 		t.Fatalf("ensureCodexProviderConfig: %v", err)
 	}

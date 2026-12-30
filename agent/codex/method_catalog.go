@@ -152,12 +152,12 @@ func (s *appServerSession) offerMethodTools(params map[string]any) {
 // Codex restores the original declarations itself. Restore only the matching
 // routes, never permissions or descriptions from a local transcript. On use,
 // Portal's current catalog must still include the requested method.
-func (s *appServerSession) restoreMethodTools(path string) {
+func (s *appServerSession) restoreMethodTools(functions []string) {
 	if !s.ownComputer || !s.threadTeamTool.Load() {
 		return
 	}
 	var rows []methodOffer
-	for _, name := range rolloutFunctionNames(path) {
+	for _, name := range functions {
 		if id, ok := strings.CutPrefix(name, "start_"); ok && methodNamePattern.MatchString(id) {
 			rows = append(rows, methodOffer{ID: id})
 		}

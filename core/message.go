@@ -208,6 +208,9 @@ type Message struct {
 // It is never inferred from prompt text and must only be populated by a trusted
 // platform adapter such as the authenticated Tomako Bridge connection.
 type SessionRuntime struct {
+	// Local absolute limit shared by admission, thread preparation and Send.
+	// Never accept a caller-supplied clock or transfer it between hosts.
+	TurnDeadline time.Time `json:"-"`
 	// ResearchLimits is supplied only by Portal for a metered automatic task.
 	ResearchLimits *ResearchLimits `json:"research_limits,omitempty"`
 	// IsolationKey is a Portal-computed SHA-256 scope for one external conversation.
@@ -279,6 +282,9 @@ type SessionRuntime struct {
 	// WebReader is the Portal-resolved route of the helper model that answers one
 	// question about a page read by the web page tool. Nil keeps that mode off.
 	WebReader *HelperModelRoute `json:"web_reader,omitempty"`
+	// SchedulingClass is the trusted initiator's priority. Unattended is a
+	// separate tool restriction, e.g. a person requesting a private draft.
+	SchedulingClass string `json:"scheduling_class,omitempty"`
 	// ExecutionProfile "unattended" marks work Portal runs on a schedule with
 	// nobody watching (a standing task's run): no tool may wait on a person.
 	ExecutionProfile string `json:"execution_profile,omitempty"`
@@ -309,6 +315,11 @@ type SessionRuntime struct {
 	SubscriptionHarness         string `json:"subscription_harness,omitempty"`
 	SubscriptionModel           string `json:"subscription_model,omitempty"`
 	SubscriptionReasoningEffort string `json:"subscription_reasoning_effort,omitempty"`
+}
+
+// DeadlineExpired reports whether the local turn budget has been spent.
+func (r SessionRuntime) DeadlineExpired() bool {
+	return !r.TurnDeadline.IsZero() && !time.Now().Before(r.TurnDeadline)
 }
 
 // ResearchLimits bounds physical provider attempts and page reads, including retries.

@@ -15,7 +15,7 @@ func TestBridgeFinalStreamSurvivesBackendReconnect(t *testing.T) {
 			old := dialWS(t, url, nil)
 			register(t, old, "test-backend", []string{"text", "preview", "token_stream"})
 			rc := newBridgeReplyCtx(bs.getAdapter("test-backend"), "test-backend:own-task", "llm-reconnect")
-			rc.SetUsage(123, 45)
+			rc.setResult(time.Now(), 123, 45, "")
 			rc.ObserveResponseSource("native_final")
 			rc.ObserveFinalResponseItem("answer-1")
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -35,7 +35,10 @@ func TestBridgeFinalStreamSurvivesBackendReconnect(t *testing.T) {
 			}
 			body := `{"result":"` + strings.Repeat("complete evidence ", 2000) + `"}`
 			done := make(chan bool, 1)
-			go func() { done <- sp.finish(body, "[ctx: ~6%] · deepseek · high") }()
+			go func() {
+				delivered, err := sp.finish(body, "[ctx: ~6%] · deepseek · high")
+				done <- delivered && err == nil
+			}()
 			select {
 			case <-done:
 				t.Fatal("offline final was silently discarded")

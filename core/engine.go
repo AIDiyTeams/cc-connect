@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"runtime"
 	"sort"
@@ -303,10 +302,6 @@ type Engine struct {
 	// their prompt to the agent yet. See turnLaunch.
 	launchMu     sync.Mutex
 	turnLaunches map[string]map[*turnLaunch]struct{}
-	// agentStartupLocks serialise agent startups per Agent instance, outside
-	// interactiveMu. See getOrCreateInteractiveStateWithRuntime.
-	startupMuGuard    sync.Mutex
-	agentStartupLocks map[any]*agentStartupLock
 	// interactiveStartups holds the agent startups in flight, by session key.
 	// Protected by interactiveMu.
 	interactiveStartups map[*interactiveStartup]string
@@ -373,7 +368,8 @@ type interactiveState struct {
 	mediaDeliveryMode      string // protected by mu; scoped to the current turn
 	turnBudgetSeconds      int    // protected by mu; replaced for every foreground/queued turn
 	agentSession           AgentSession
-	startErr               error // why agentSession could not be started
+	cancelAgent            context.CancelFunc // released after graceful Close, never at turn end
+	startErr               error              // why agentSession could not be started
 	platform               Platform
 	replyCtx               any
 	currentMessageID       string
@@ -4289,7 +4285,9 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 	if agent != e.agent {
 		agentOverride = agent
 	}
-	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, msg.Runtime)
+	runtime := msg.Runtime
+	runtime.TurnDeadline = e.turnDeadline(turnStart, runtime.TurnBudgetSeconds)
+	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, runtime)
 
 	// Set workspaceDir on the state for idle reaper identification
 	if workspaceDir != "" {
@@ -4319,6 +4317,8 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 
 	if state.agentSession == nil {
 		switch {
+		case errors.Is(state.startErr, context.DeadlineExceeded):
+			e.failTurn(p, msg.ReplyCtx, "AGENT_TURN_TIMEOUT", e.i18n.T(MsgFailedToStartAgentSession))
 		case msg.Runtime.Sealed && errors.Is(state.startErr, ErrSessionMaterialUnavailable):
 			e.failSealedTurn(p, msg)
 		case msg.Runtime.Sealed:
@@ -4419,7 +4419,7 @@ func (e *Engine) processInteractiveTurn(p Platform, msg *Message, session *Sessi
 	// EventPermissionRequest while blocked — the event loop must run in parallel.
 	sendDone := make(chan error, 1)
 	go func() {
-		sendDone <- sendTurnToAgent(state.agentSession, e.agent.Name(), session, sessions, msg.MessageID, msg.Runtime, promptContent, msg.Images, msg.Files)
+		sendDone <- sendTurnToAgent(state.agentSession, e.agent.Name(), session, sessions, msg.MessageID, runtime, promptContent, msg.Images, msg.Files)
 	}()
 
 	e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, msg.Content)
@@ -4664,24 +4664,14 @@ func startSessionWithRuntime(ctx context.Context, agent Agent, sessionID string,
 	return agent.StartSession(ctx, sessionID)
 }
 
-// When agentOverride is non-nil it is used instead of e.agent to start the session.
-// ccSessionKey, when non-empty, is used for CC_SESSION_KEY env injection; otherwise sessionKey is used.
-func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, startupRuntime ...SessionRuntime) *interactiveState {
-	var runtime SessionRuntime
-	if len(startupRuntime) > 0 {
-		runtime = startupRuntime[0]
-	}
-	return e.getOrCreateInteractiveStateWithRuntime(sessionKey, p, replyCtx, session, sessions, agentOverride, ccSessionKey, runtime)
-}
-
-// getOrCreateInteractiveStateWithRuntime returns the conversation's live agent
+// getOrCreateInteractiveStateWith returns the conversation's live agent
 // state, starting an agent when there is none.
 //
 // Agent startup (a process spawn, seconds on resume) runs outside
 // interactiveMu: that lock guards the state map every conversation's incoming
 // messages, stops and interaction responses go through, and a platform read
 // loop must not wait for another conversation's startup. Startup is
-// serialised per agent instance by its startup mutex instead, because the
+// serialised per agent instance by the process-wide gate, because the
 // per-session env and platform prompt are injected into the shared Agent and
 // read back by StartSession; it is held until the new state is published, so
 // concurrent startups of one conversation spawn a single agent.
@@ -4691,7 +4681,13 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 // A stop or reset of the conversation while its agent is starting has already
 // cleared the conversation's state, so the started agent is not published; it
 // is closed and returned as a stopped state for the caller to unwind.
-func (e *Engine) getOrCreateInteractiveStateWithRuntime(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, runtime SessionRuntime) *interactiveState {
+// When agentOverride is non-nil it is used instead of e.agent to start the session.
+// ccSessionKey, when non-empty, is used for CC_SESSION_KEY env injection; otherwise sessionKey is used.
+func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, startupRuntime ...SessionRuntime) *interactiveState {
+	var runtime SessionRuntime
+	if len(startupRuntime) > 0 {
+		runtime = startupRuntime[0]
+	}
 	if state := e.reusableInteractiveState(sessionKey, session, runtime); state != nil {
 		return state
 	}
@@ -4702,37 +4698,88 @@ func (e *Engine) getOrCreateInteractiveStateWithRuntime(sessionKey string, p Pla
 		agent = agentOverride
 	}
 
-	unlockStartup := e.lockAgentStartup(agent)
-	// Another caller may have started this conversation's agent while we
-	// waited for the startup mutex.
-	if state := e.reusableInteractiveState(sessionKey, session, runtime); state != nil {
-		unlockStartup()
-		return state
+	ctx, startup := e.beginInteractiveStartup(sessionKey, runtime.TurnDeadline)
+	release, err := bridgeStarts.acquire(ctx, startupKey(agent), runtime.SchedulingClass)
+	start := interactiveAgentStart{err: err}
+	if err == nil {
+		// Another caller may have published this conversation while we waited.
+		if state := e.reusableInteractiveState(sessionKey, session, runtime); state != nil {
+			startup.close()
+			e.interactiveMu.Lock()
+			delete(e.interactiveStartups, startup)
+			e.interactiveMu.Unlock()
+			release()
+			return state
+		}
+		start = e.startInteractiveAgent(ctx, sessionKey, p, session, sessions, agent, ccSessionKey, runtime)
 	}
-	startup := e.beginInteractiveStartup(sessionKey)
-	start := e.startInteractiveAgent(sessionKey, p, session, sessions, agent, ccSessionKey, runtime)
+	if startup.timer != nil {
+		startup.timer.Stop()
+	}
+	if runtime.DeadlineExpired() {
+		start.err = context.DeadlineExceeded
+	} else if ctx.Err() != nil {
+		start.err = ctx.Err()
+	}
+	state := &interactiveState{
+		agent: agent, platform: p, replyCtx: replyCtx, eventsNeedResync: true, startErr: start.err,
+	}
+	if start.err == nil {
+		state.agentSession, state.cancelAgent = start.session, startup.cancel
+		bindStartedSession(start.session, session, sessions, agent)
+	} else {
+		startup.cancel()
+	}
+	published := e.publishInteractiveState(sessionKey, state, startup)
+	if release != nil {
+		release()
+	}
 
-	if start.canceled {
-		newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true}
-		state := e.publishInteractiveState(sessionKey, newState, startup)
-		unlockStartup()
-		return state
+	// A late process belongs to us only if publication failed. After publication
+	// the stopper owns Close, even if it ran before the start notification.
+	if start.session != nil && (!published || start.err != nil) {
+		state.closeAgentSessionAsync(sessionKey, start.session)
 	}
+	if published && !state.isStopped() {
+		e.reportAgentStart(start, agent.Name(), sessionKey, session.GetAgentSessionID(), p, replyCtx)
+	}
+	return state
+}
+
+// Call potentially blocking platform hooks after releasing the startup slot.
+func (e *Engine) reportAgentStart(start interactiveAgentStart, name, sessionKey, id string, p Platform, replyCtx any) {
 	if start.err != nil {
-		newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, startErr: start.err}
-		state := e.publishInteractiveState(sessionKey, newState, startup)
-		unlockStartup()
 		slog.Error("failed to start interactive session", "error", start.err, "elapsed", start.elapsed)
 		e.hooks.Emit(HookEvent{
-			Event:      HookEventError,
-			SessionKey: sessionKey,
-			Platform:   p.Name(),
-			Error:      fmt.Sprintf("failed to start session: %v", start.err),
+			Event: HookEventError, SessionKey: sessionKey, Platform: p.Name(),
+			Error: fmt.Sprintf("failed to start session: %v", start.err),
 		})
-		return state
+		return
 	}
-	agentSession := start.session
+	if start.elapsed >= slowAgentStart {
+		slog.Warn("slow agent session start", "elapsed", start.elapsed, "agent", name, "session_id", start.sessionID)
+	}
+	// Surface any startup warning (e.g. permission mode downgrade under root) to the IM user.
+	if warner, ok := start.session.(StartupWarner); ok {
+		if msg := warner.StartupWarning(); msg != "" {
+			e.send(p, replyCtx, msg)
+		}
+	}
 
+	slog.Info("session spawned", "session_key", sessionKey, "agent_session", id, "is_resume", start.isResume, "elapsed", start.elapsed)
+
+	e.hooks.Emit(HookEvent{
+		Event:      HookEventSessionStarted,
+		SessionKey: sessionKey,
+		Platform:   p.Name(),
+		Extra: map[string]any{
+			"agent_session_id": id,
+			"is_resume":        start.isResume,
+		},
+	})
+}
+
+func bindStartedSession(agentSession AgentSession, session *Session, sessions *SessionManager, agent Agent) {
 	// The startup lock is held until the state is published, so a caller
 	// waiting for it finds this agent instead of starting a second one.
 	if newID := agentSession.CurrentSessionID(); newID != "" {
@@ -4753,46 +4800,6 @@ func (e *Engine) getOrCreateInteractiveStateWithRuntime(sessionKey string, p Pla
 			sessions.Save()
 		}
 	}
-
-	newState := &interactiveState{
-		agentSession:     agentSession,
-		platform:         p,
-		replyCtx:         replyCtx,
-		agent:            agent,
-		eventsNeedResync: true,
-	}
-	state := e.publishInteractiveState(sessionKey, newState, startup)
-	unlockStartup()
-
-	if start.elapsed >= slowAgentStart {
-		slog.Warn("slow agent session start", "elapsed", start.elapsed, "agent", agent.Name(), "session_id", start.sessionID)
-	}
-	if state.isStopped() {
-		slog.Info("agent started for a stopped turn or during shutdown; closing it",
-			"session_key", sessionKey, "agent_session", session.GetAgentSessionID(), "elapsed", start.elapsed)
-		e.closeAgentSessionAsync(sessionKey, agentSession)
-		return state
-	}
-	// Surface any startup warning (e.g. permission mode downgrade under root) to the IM user.
-	if warner, ok := agentSession.(StartupWarner); ok {
-		if msg := warner.StartupWarning(); msg != "" {
-			e.send(p, replyCtx, msg)
-		}
-	}
-
-	slog.Info("session spawned", "session_key", sessionKey, "agent_session", session.GetAgentSessionID(), "is_resume", start.isResume, "elapsed", start.elapsed)
-
-	e.hooks.Emit(HookEvent{
-		Event:      HookEventSessionStarted,
-		SessionKey: sessionKey,
-		Platform:   p.Name(),
-		Extra: map[string]any{
-			"agent_session_id": session.GetAgentSessionID(),
-			"is_resume":        start.isResume,
-		},
-	})
-
-	return state
 }
 
 // reusableInteractiveState returns the conversation's live agent state when it
@@ -4804,6 +4811,9 @@ func (e *Engine) reusableInteractiveState(sessionKey string, session *Session, r
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]
 	if !ok || state.agentSession == nil || !state.agentSession.Alive() {
+		if ok && state.agentSession != nil && state.cancelAgent != nil {
+			state.cancelAgent()
+		}
 		e.interactiveMu.Unlock()
 		return nil
 	}
@@ -4840,63 +4850,44 @@ func (e *Engine) reusableInteractiveState(sessionKey string, session *Session, r
 	// Close synchronously to prevent race condition where old agent
 	// continues outputting while new agent starts (issue #327). The close
 	// can take minutes, so it runs outside interactiveMu.
-	e.closeAgentSessionWithTimeout(sessionKey, stale)
+	state.closeAgentSessionWithTimeout(sessionKey, stale)
 	return nil
-}
-
-// lockAgentStartup serialises startups on agent and returns the unlock. An
-// entry lives only while a startup holds or waits for it, so agents of reaped
-// workspaces leave nothing behind.
-func (e *Engine) lockAgentStartup(agent Agent) func() {
-	// An Agent whose dynamic type cannot be a map key shares one lock.
-	var key any = agent
-	if agent == nil || !reflect.TypeOf(agent).Comparable() {
-		key = nil
-	}
-	e.startupMuGuard.Lock()
-	if e.agentStartupLocks == nil {
-		e.agentStartupLocks = make(map[any]*agentStartupLock)
-	}
-	l := e.agentStartupLocks[key]
-	if l == nil {
-		l = &agentStartupLock{}
-		e.agentStartupLocks[key] = l
-	}
-	l.refs++
-	e.startupMuGuard.Unlock()
-
-	l.mu.Lock()
-	return func() {
-		l.mu.Unlock()
-		e.startupMuGuard.Lock()
-		l.refs--
-		if l.refs == 0 {
-			delete(e.agentStartupLocks, key)
-		}
-		e.startupMuGuard.Unlock()
-	}
-}
-
-type agentStartupLock struct {
-	mu   sync.Mutex
-	refs int // protected by Engine.startupMuGuard
 }
 
 // interactiveStartup is an agent startup in flight. reset is set when the
 // conversation is stopped or reset meanwhile (protected by interactiveMu).
 type interactiveStartup struct {
-	reset bool
+	cancel context.CancelFunc
+	timer  *time.Timer
+	reset  bool
 }
 
-func (e *Engine) beginInteractiveStartup(sessionKey string) *interactiveStartup {
-	startup := &interactiveStartup{}
+func (s *interactiveStartup) close() {
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.cancel()
+}
+
+// Agents retain their startup context for the lifetime of the process.
+// Disarm the turn timer on publication, then cancel only after graceful Close.
+func (e *Engine) beginInteractiveStartup(sessionKey string, deadline time.Time) (context.Context, *interactiveStartup) {
+	ctx, cancel := context.WithCancel(e.ctx)
+	startup := &interactiveStartup{cancel: cancel}
+	if !deadline.IsZero() {
+		if delay := time.Until(deadline); delay > 0 {
+			startup.timer = time.AfterFunc(delay, cancel)
+		} else {
+			cancel()
+		}
+	}
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
 	if e.interactiveStartups == nil {
 		e.interactiveStartups = make(map[*interactiveStartup]string)
 	}
 	e.interactiveStartups[startup] = sessionKey
-	return startup
+	return ctx, startup
 }
 
 // resetInteractiveStartupsLocked marks the conversation's startups in flight
@@ -4905,6 +4896,7 @@ func (e *Engine) resetInteractiveStartupsLocked(sessionKey string) {
 	for startup, key := range e.interactiveStartups {
 		if key == sessionKey {
 			startup.reset = true
+			startup.close()
 		}
 	}
 }
@@ -4916,17 +4908,17 @@ func (e *Engine) resetInteractiveStartupsLocked(sessionKey string) {
 // untouched. So is a started agent once the engine is shutting down:
 // Engine.Stop cancels e.ctx before it collects the states to close, so an
 // agent published after that would be leaked.
-func (e *Engine) publishInteractiveState(sessionKey string, newState *interactiveState, startup *interactiveStartup) *interactiveState {
+func (e *Engine) publishInteractiveState(sessionKey string, newState *interactiveState, startup *interactiveStartup) bool {
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
 	delete(e.interactiveStartups, startup)
-	if startup.reset || (newState.agentSession != nil && e.ctx.Err() != nil) {
+	if startup.reset || e.ctx.Err() != nil {
 		newState.markStopped()
-		return newState
+		return false
 	}
 	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 	e.interactiveStates[sessionKey] = newState
-	return newState
+	return true
 }
 
 type interactiveAgentStart struct {
@@ -4935,12 +4927,11 @@ type interactiveAgentStart struct {
 	isResume  bool
 	elapsed   time.Duration
 	err       error
-	canceled  bool // engine shutting down; nothing was started
 }
 
 // startInteractiveAgent injects the conversation's settings into agent and
-// starts its session. The caller holds agent's startup mutex.
-func (e *Engine) startInteractiveAgent(sessionKey string, p Platform, session *Session, sessions *SessionManager, agent Agent, ccSessionKey string, runtime SessionRuntime) interactiveAgentStart {
+// starts its session. The caller holds the Agent's startup slot.
+func (e *Engine) startInteractiveAgent(ctx context.Context, sessionKey string, p Platform, session *Session, sessions *SessionManager, agent Agent, ccSessionKey string, runtime SessionRuntime) interactiveAgentStart {
 	ccKey := sessionKey
 	if ccSessionKey != "" {
 		ccKey = ccSessionKey
@@ -4978,9 +4969,9 @@ func (e *Engine) startInteractiveAgent(sessionKey string, p Platform, session *S
 	}
 
 	// Check if context is already canceled (e.g. during shutdown/restart)
-	if e.ctx.Err() != nil {
+	if ctx.Err() != nil {
 		slog.Debug("skipping session start: context canceled", "session_key", sessionKey)
-		return interactiveAgentStart{canceled: true}
+		return interactiveAgentStart{err: ctx.Err()}
 	}
 
 	// Restore the agent's active provider from the session before starting a
@@ -5002,7 +4993,10 @@ func (e *Engine) startInteractiveAgent(sessionKey string, p Platform, session *S
 	// can detect the mismatch and we should clear the ID rather than
 	// resume a conversation that has nothing to do with this project.
 	if startSessionID != "" && !runtime.Sealed {
-		if validator, ok := agent.(SessionIDValidator); ok && !validator.ValidateSessionID(e.ctx, startSessionID) {
+		if validator, ok := agent.(SessionIDValidator); ok && !validator.ValidateSessionID(ctx, startSessionID) {
+			if ctx.Err() != nil {
+				return interactiveAgentStart{err: ctx.Err()}
+			}
 			slog.Warn("session ID does not belong to this project, clearing it",
 				"session_key", sessionKey, "invalid_session_id", startSessionID)
 			session.SetAgentSessionID("", agent.Name())
@@ -5012,11 +5006,11 @@ func (e *Engine) startInteractiveAgent(sessionKey string, p Platform, session *S
 	}
 	isResume := startSessionID != ""
 	startAt := time.Now()
-	agentSession, err := startSessionRetryingInterrupted(e.ctx, sessionKey, func() (AgentSession, error) {
-		return startSessionWithRuntime(e.ctx, agent, startSessionID, runtime)
+	agentSession, err := startSessionRetryingInterrupted(ctx, sessionKey, func() (AgentSession, error) {
+		return startSessionWithRuntime(ctx, agent, startSessionID, runtime)
 	})
 	startElapsed := time.Since(startAt)
-	if err != nil && startSessionID != "" && !runtime.Sealed {
+	if err != nil && ctx.Err() == nil && startSessionID != "" && !runtime.Sealed {
 		// If resume/continue failed, try a fresh session as fallback.
 		slog.Error("session resume failed, falling back to fresh session",
 			"session_key", sessionKey, "failed_session_id", startSessionID,
@@ -5026,7 +5020,7 @@ func (e *Engine) startInteractiveAgent(sessionKey string, p Platform, session *S
 		session.SetAgentSessionID("", agent.Name())
 		sessions.Save()
 		startAt = time.Now()
-		agentSession, err = startSessionWithRuntime(e.ctx, agent, "", runtime)
+		agentSession, err = startSessionWithRuntime(ctx, agent, "", runtime)
 		startElapsed = time.Since(startAt)
 		if err == nil {
 			slog.Info("fresh session started after resume failure",
@@ -5098,7 +5092,7 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 	// an empty map and reports "No execution in progress" while
 	// the agent session Close() is still blocking (up to 130s).
 	if agentSession != nil {
-		e.closeAgentSessionWithTimeout(sessionKey, agentSession)
+		state.closeAgentSessionWithTimeout(sessionKey, agentSession)
 	}
 
 	// Now delete the state from the map after the session is closed.
@@ -5114,14 +5108,17 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 	e.interactiveMu.Unlock()
 }
 
-func (e *Engine) closeAgentSessionAsync(sessionKey string, agentSession AgentSession) {
+func (state *interactiveState) closeAgentSessionAsync(sessionKey string, agentSession AgentSession) {
 	if agentSession == nil {
 		return
 	}
-	go e.closeAgentSessionWithTimeout(sessionKey, agentSession)
+	go state.closeAgentSessionWithTimeout(sessionKey, agentSession)
 }
 
-func (e *Engine) closeAgentSessionWithTimeout(sessionKey string, agentSession AgentSession) {
+func (state *interactiveState) closeAgentSessionWithTimeout(sessionKey string, agentSession AgentSession) {
+	if state.cancelAgent != nil {
+		defer state.cancelAgent()
+	}
 	if agentSession == nil {
 		return
 	}
@@ -5613,7 +5610,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		turnLimit = e.turnTimeLimit(seconds)
 		turnDeadlineCh = nil
 		if turnLimit > 0 {
-			turnDeadlineTimer = time.NewTimer(turnLimit)
+			turnDeadlineTimer = time.NewTimer(time.Until(turnStart.Add(turnLimit)))
 			turnDeadlineCh = turnDeadlineTimer.C
 		}
 	}
@@ -6655,23 +6652,25 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			fullResponse = cleanResponse
 
-			turnDuration := time.Since(turnStart)
+			completedAt := time.Now()
 			slog.Info("turn complete",
 				"session", session.ID,
 				"agent_session", session.GetAgentSessionID(),
 				"msg_id", msgID,
 				"tools", toolCount,
 				"response_len", len(fullResponse),
-				"turn_duration", turnDuration,
+				"turn_duration", completedAt.Sub(turnStart),
 				"input_tokens", event.InputTokens,
 				"output_tokens", event.OutputTokens,
 				"silent", isSilent,
 			)
 
-			// Attach token usage + session display name to bridge reply context.
 			if rc, ok := replyCtx.(*bridgeReplyCtx); ok {
-				rc.SetUsage(event.InputTokens, event.OutputTokens)
-				rc.SetSessionName(e.currentSessionDisplayName(replyAgent, sessions, session.GetAgentSessionID()))
+				var title string
+				if !rc.isolated {
+					title = sessions.cachedReplyTitle(session)
+				}
+				rc.setResult(completedAt, event.InputTokens, event.OutputTokens, title)
 			}
 
 			// DEBUG: full assistant response for in-depth debugging.
@@ -6818,7 +6817,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 				slog.Debug("EventResult: suppressed duplicate side-channel text", "response_len", len(fullResponse))
-			} else if sp.finish(fullResponse, statusFooter) {
+			} else if delivered, err := sp.finish(fullResponse, statusFooter); err != nil {
+				slog.Error("stream final delivery failed", "platform", p.Name(), "error", err)
+				return
+			} else if delivered {
 				sentAnswer = true
 				slog.Debug("EventResult: finalized via stream preview", "response_len", len(fullResponse), "footer_len", len(statusFooter))
 			} else {
@@ -6937,6 +6939,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				queuedContinues := continueQueuedResume(session, state.agentSession, &queued)
 				queuedPrompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
 
+				turnStart = time.Now()
+				queued.runtime.TurnDeadline = e.turnDeadline(turnStart, queued.runtime.TurnBudgetSeconds)
 				nextSend := make(chan error, 1)
 				go func() {
 					nextSend <- sendTurnToAgent(state.agentSession, e.agent.Name(), session, sessions, queued.messageID, queued.runtime, queuedPrompt, queued.images, queued.files)
@@ -6952,7 +6956,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				textParts = nil
 				segmentStart = 0
 				toolCount = 0
-				turnStart = time.Now()
 				resetTurnDeadline(queued.runtime.TurnBudgetSeconds)
 				firstEventLogged = false
 				waitStart = time.Now()
@@ -7163,7 +7166,10 @@ channelClosed:
 					}
 				}
 			}
-		} else if sp.finish(fullResponse, "") {
+		} else if delivered, err := sp.finish(fullResponse, ""); err != nil {
+			slog.Error("stream final delivery failed", "platform", p.Name(), "error", err)
+			return
+		} else if delivered {
 			slog.Debug("stream preview: finalized in-place (process exited)")
 		} else {
 			for _, chunk := range splitMessage(fullResponse, maxPlatformMessageLen) {
@@ -7421,6 +7427,8 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			session.AddHistory("user", queued.content)
 		}
 
+		turnStart := time.Now()
+		queued.runtime.TurnDeadline = e.turnDeadline(turnStart, queued.runtime.TurnBudgetSeconds)
 		sendDone := make(chan error, 1)
 		go func() {
 			sendDone <- sendTurnToAgent(state.agentSession, e.agent.Name(), session, sessions, queued.messageID, queued.runtime, prompt, queued.images, queued.files)
@@ -7432,7 +7440,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 
 		slog.Info("processing queued message", "session", sessionKey)
-		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, time.Now(), stopTyping, sendDone, queued.replyCtx, queued.content)
+		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, turnStart, stopTyping, sendDone, queued.replyCtx, queued.content)
 	}
 }
 
@@ -7445,6 +7453,13 @@ func (e *Engine) turnTimeLimit(seconds int) time.Duration {
 	return e.maxTurnTime
 }
 
+func (e *Engine) turnDeadline(start time.Time, seconds int) time.Time {
+	if limit := e.turnTimeLimit(seconds); limit > 0 {
+		return start.Add(limit)
+	}
+	return time.Time{}
+}
+
 func sendWithSessionRuntime(
 	session AgentSession,
 	runtime SessionRuntime,
@@ -7452,6 +7467,9 @@ func sendWithSessionRuntime(
 	images []ImageAttachment,
 	files []FileAttachment,
 ) error {
+	if runtime.DeadlineExpired() {
+		return context.DeadlineExceeded
+	}
 	if runtime.TurnBudgetSeconds < 0 || runtime.TurnBudgetSeconds > 3600 {
 		return fmt.Errorf("invalid runtime turn budget: must be between 0 and 3600 seconds")
 	}
@@ -11367,7 +11385,7 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 		state.pendingMessages = nil
 		state.mu.Unlock()
 	}
-	e.closeAgentSessionAsync(sessionKey, agentSession)
+	state.closeAgentSessionAsync(sessionKey, agentSession)
 
 	e.hooks.Emit(HookEvent{
 		Event:      HookEventSessionEnded,

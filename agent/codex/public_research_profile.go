@@ -1,13 +1,7 @@
 package codex
 
 import (
-	"bufio"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"os"
-	"strings"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -70,58 +64,6 @@ func (s *appServerSession) publicResearch() bool {
 	s.runtimeMu.RLock()
 	defer s.runtimeMu.RUnlock()
 	return s.runtime.ToolProfile == core.ToolProfilePublicResearch
-}
-
-// Codex restores dynamic tools from persisted session metadata on resume; the
-// thread/resume API does not accept replacement dynamicTools. A process restart
-// therefore needs the same profile transition check as a live session. Read
-// only the bounded metadata record, never conversation or reasoning content.
-func (s *appServerSession) resumedResearchProfileChanged(threadID, path string) bool {
-	if s.githubProject() {
-		// Always rebind the current product and inspect live receipts on a fresh process.
-		return true
-	}
-	if path == "" && threadID != "" {
-		path = findSessionFile(threadID, s.codexHome)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return s.publicResearch()
-	}
-	defer file.Close()
-	line, err := bufio.NewReader(io.LimitReader(file, rolloutSessionMetaLimit)).ReadBytes('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return s.publicResearch()
-	}
-	var entry struct {
-		Type    string `json:"type"`
-		Payload struct {
-			BaseInstructions struct {
-				Text string `json:"text"`
-			} `json:"base_instructions"`
-		} `json:"payload"`
-	}
-	if json.Unmarshal(line, &entry) != nil || entry.Type != "session_meta" {
-		return s.publicResearch()
-	}
-	base := entry.Payload.BaseInstructions.Text
-	if strings.HasPrefix(base, githubProjectMarker) {
-		return true
-	}
-	// Fenced application threads end their base instructions with the static
-	// sandbox note (shareFencedPromptPrefix). The profile markers precede it;
-	// read them without it, or every resume after a restart looks like a profile
-	// change and starts an empty thread (Test 2026-12-08: a first-visit repair
-	// lost its research and returned no cards).
-	base = strings.TrimSuffix(strings.TrimRight(base, "\n"), "\n\n"+fencedSandboxNote)
-	// The first shipped profile had no marker. Accept its exact pinned text so
-	// existing Test threads can also return to the ordinary execution tools.
-	legacyBase := strings.TrimPrefix(publicResearchBaseInstructions, publicResearchProfileMarker+"\n")
-	wasResearch := strings.HasPrefix(base, publicResearchProfileMarker+"\n") || base == legacyBase
-	hadExternalData := strings.HasSuffix(base, "\n"+researchExternalDataMarker)
-	base = strings.TrimSuffix(base, "\n"+researchExternalDataMarker)
-	return wasResearch != s.publicResearch() || hadExternalData != s.researchExternalData() || strings.HasSuffix(base, "\n"+firstVisitSearchMarker) != s.firstVisitSearch() ||
-		strings.HasSuffix(base, "\n"+researchSupplementMarker) != s.researchSearchSupplement()
 }
 
 func (s *appServerSession) applyPublicResearchProfile(params, config map[string]any) {

@@ -1,46 +1,103 @@
 package codex
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
-// ensureCodexProviderConfig writes or updates a [model_providers.<name>] section
-// in $CODEX_HOME/config.toml so that Codex CLI can use the provider's wire_api
-// and http_headers settings.
-func ensureCodexProviderConfig(codexHome, name, baseURL, wireAPI string, headers map[string]string) error {
+type providerAuthSource uint8
+
+const (
+	inheritProviderAuth providerAuthSource = iota
+	providerEnvAuth
+	providerFileAuth
+)
+
+type providerOverride struct {
+	name    string
+	section string
+	auth    providerAuthSource
+}
+
+func newProviderOverride(name, baseURL, wireAPI string, headers map[string]string, auth providerAuthSource) providerOverride {
 	if name == "" {
+		return providerOverride{}
+	}
+	return providerOverride{name: name, section: buildProviderSection(name, baseURL, wireAPI, headers, auth), auth: auth}
+}
+
+// Materialize the final generation once. Writing an intermediate host-only
+// file can race another process starting in this home and invalidates warm
+// workers, even when the operator has changed nothing.
+func ensureCodexProviderConfig(codexHome, inherited string, provider providerOverride) error {
+	if inherited == "" && provider.name == "" {
 		return nil
 	}
 	home, err := resolveCodexHomeForConfig(codexHome)
 	if err != nil {
 		return fmt.Errorf("codex: resolve codex home: %w", err)
 	}
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		return fmt.Errorf("codex: mkdir codex home: %w", err)
+	path := filepath.Join(home, "config.toml")
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("codex: read workspace config %q: %w", path, err)
 	}
-
-	cfgPath := filepath.Join(home, "config.toml")
-	raw, _ := os.ReadFile(cfgPath)
 	content := string(raw)
-
-	section := buildProviderSection(name, baseURL, wireAPI, headers)
-	updated := upsertProviderSection(content, name, section)
-
-	if err := os.WriteFile(cfgPath, []byte(updated), 0o644); err != nil {
+	if inherited != "" {
+		// TOML root keys (including the local model catalog) must precede
+		// provider sections. The workspace's own project trust follows them.
+		catalog, trust := workspaceModelCatalogSetting(extractTrustOnly(content))
+		content = catalog + inherited + "\n"
+		if trust != "" {
+			content += "\n" + strings.TrimRight(trust, "\n") + "\n"
+		}
+	}
+	if provider.name != "" {
+		content = upsertProviderSection(content, provider.name, provider.section)
+	}
+	if err := syncPrivateConfig(path, raw, content); err != nil {
 		return fmt.Errorf("codex: write config.toml: %w", err)
 	}
-	slog.Debug("codex: wrote provider config", "provider", name, "path", cfgPath)
 	return nil
 }
 
-// ensureCodexAuth writes $CODEX_HOME/auth.json with the provider's API key,
-// matching cc-switch's approach: {"OPENAI_API_KEY": "...", "auth_mode": "api_key"}.
-// This is the standard way to authenticate Codex CLI with third-party providers.
+// Never keep a symlink or a permissive file, even for identical contents.
+func syncPrivateConfig(path string, existing []byte, content string) error {
+	if string(existing) == content {
+		if info, err := os.Lstat(path); err == nil && info.Mode() == 0o600 {
+			return nil
+		}
+	}
+	return writeFileAtomic(path, []byte(content), 0o600)
+}
+
+// A pooled worker is bound to the credential file generation. Replacing an
+// identical private file would invalidate every warm worker on the next turn.
+func samePrivateAuth(home string, expected []byte) bool {
+	info, err := os.Lstat(filepath.Join(home, "auth.json"))
+	if err != nil || info.Mode() != 0o600 || info.Size() != int64(len(expected)) {
+		return false
+	}
+	f, err := os.OpenInRoot(home, "auth.json")
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if current, err := f.Stat(); err != nil || !os.SameFile(info, current) || current.Mode() != 0o600 {
+		return false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(len(expected))+1))
+	return err == nil && bytes.Equal(data, expected)
+}
+
 func ensureCodexAuth(codexHome, apiKey string) error {
 	if apiKey == "" {
 		return nil
@@ -62,9 +119,13 @@ func ensureCodexAuth(codexHome, apiKey string) error {
 	if err != nil {
 		return fmt.Errorf("codex: marshal auth.json: %w", err)
 	}
+	data = append(data, '\n')
+	if samePrivateAuth(home, data) {
+		return nil
+	}
 	// Inherited auth may be a symlink to the developer's global login. Rename
 	// a private file over the link; never follow it and overwrite that login.
-	if err := writeFileAtomic(authPath, append(data, '\n'), 0o600); err != nil {
+	if err := writeFileAtomic(authPath, data, 0o600); err != nil {
 		return fmt.Errorf("codex: write auth.json: %w", err)
 	}
 	slog.Debug("codex: wrote auth.json", "path", authPath)
@@ -89,8 +150,8 @@ func resolveCodexHomeForConfig(explicit string) (string, error) {
 // provider/cc-switch configuration without requiring every cc-connect project to
 // re-declare providers.
 //
-//   - auth.json is symlinked to the global one. Codex only reads it, so a shared
-//     symlink is safe and rotated keys propagate to all per-user workspaces.
+//   - Without an explicit provider key, link auth.json to the global login
+//     so its key rotations propagate to the workspace.
 //   - config.toml CANNOT be symlinked: Codex writes per-user [projects.*] trust
 //     entries into it on startup, which would funnel every user's trust into the
 //     shared global file. Provider routing is synced on every StartSession.
@@ -99,13 +160,10 @@ func resolveCodexHomeForConfig(explicit string) (string, error) {
 //     trust entries are preserved. Editing the global
 //     config.toml's provider section thus takes effect for every user on its next
 //     session, giving a single source of truth equivalent to a symlink.
-//
-// Later ensureCodexProviderConfig / ensureCodexAuth calls can still upsert
-// per-session overrides on top of the inherited baseline.
-func ensureCodexHomeInheritedConfig(codexHome, permissionsProfile, sharedSkillsDir string) error {
+func ensureCodexHomeInheritedConfig(codexHome, permissionsProfile, sharedSkillsDir string, provider providerOverride) error {
 	home := strings.TrimSpace(codexHome)
 	if home == "" {
-		return nil
+		return ensureCodexProviderConfig(home, "", provider)
 	}
 	globalHome, err := resolveCodexHomeForConfig("")
 	if err != nil {
@@ -115,7 +173,7 @@ func ensureCodexHomeInheritedConfig(codexHome, permissionsProfile, sharedSkillsD
 		if strings.TrimSpace(permissionsProfile) != "" {
 			return fmt.Errorf("codex: fenced session requires a private codex home")
 		}
-		return nil
+		return ensureCodexProviderConfig(home, "", provider)
 	}
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		return fmt.Errorf("codex: mkdir per-user codex home: %w", err)
@@ -123,7 +181,6 @@ func ensureCodexHomeInheritedConfig(codexHome, permissionsProfile, sharedSkillsD
 
 	// config.toml: sync provider routing config from global on every call,
 	// preserving per-user [projects.*] trust entries.
-	perUserConfig := filepath.Join(home, "config.toml")
 	globalConfig := filepath.Join(globalHome, "config.toml")
 	globalData, readErr := os.ReadFile(globalConfig)
 	if readErr != nil && strings.TrimSpace(permissionsProfile) != "" {
@@ -131,37 +188,22 @@ func ensureCodexHomeInheritedConfig(codexHome, permissionsProfile, sharedSkillsD
 		// its authoritative configuration is missing or unreadable.
 		return fmt.Errorf("codex: read global permission config %q: %w", globalConfig, readErr)
 	}
+	var inherited string
 	if readErr == nil {
-		providerCfg := extractProviderConfig(string(globalData))
-		providerCfg, err = fencedInheritedPermissions(providerCfg, permissionsProfile, sharedSkillsDir)
+		inherited, err = fencedInheritedPermissions(extractProviderConfig(string(globalData)), permissionsProfile, sharedSkillsDir)
 		if err != nil {
 			return err
 		}
-		if strings.TrimSpace(providerCfg) != "" {
-			perUserData, perr := os.ReadFile(perUserConfig)
-			switch {
-			case os.IsNotExist(perr):
-				if werr := writeFileAtomic(perUserConfig, []byte(providerCfg+"\n"), 0o600); werr != nil {
-					return fmt.Errorf("codex: write per-user config.toml: %w", werr)
-				}
-				slog.Debug("codex: created per-user config.toml with global provider config", "dst", perUserConfig)
-			case perr == nil:
-				catalogSetting, trustPart := workspaceModelCatalogSetting(extractTrustOnly(string(perUserData)))
-				// TOML top-level keys must precede any [table] section. providerCfg
-				// starts with top-level keys (model_provider, model, ...) then
-				// [model_providers.*]; per-user [projects.*] trust must come after
-				// to keep provider keys at the root scope.
-				merged := catalogSetting + providerCfg + "\n\n" + strings.TrimRight(trustPart, "\n") + "\n"
-				if werr := writeFileAtomic(perUserConfig, []byte(merged), 0o600); werr != nil {
-					return fmt.Errorf("codex: sync provider config: %w", werr)
-				}
-				slog.Debug("codex: synced global provider config into per-user config.toml", "dst", perUserConfig)
-			default:
-				return fmt.Errorf("codex: read workspace config %q: %w", perUserConfig, perr)
-			}
-		}
+	}
+	if err := ensureCodexProviderConfig(home, inherited, provider); err != nil {
+		return err
 	}
 
+	// Never replace an explicitly configured provider's private file with a
+	// global login, even temporarily while preparing another session.
+	if provider.auth != inheritProviderAuth {
+		return nil
+	}
 	// auth.json: symlink to global so updates propagate to all per-user
 	// workspaces. Replace any stale regular-file copy from older versions.
 	globalAuth := filepath.Join(globalHome, "auth.json")
@@ -283,21 +325,27 @@ func extractProviderConfig(config string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func buildProviderSection(name, baseURL, wireAPI string, headers map[string]string) string {
+func buildProviderSection(name, baseURL, wireAPI string, headers map[string]string, auth providerAuthSource) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "[model_providers.%s]\n", name)
 	fmt.Fprintf(&sb, "name = %q\n", name)
 	if baseURL != "" {
 		fmt.Fprintf(&sb, "base_url = %q\n", baseURL)
 	}
-	fmt.Fprintf(&sb, "env_key = %q\n", "OPENAI_API_KEY")
+	if auth == providerFileAuth {
+		// Fenced processes never inherit API keys. Codex treats a missing
+		// env_key as an error before it considers CODEX_HOME/auth.json.
+		sb.WriteString("requires_openai_auth = true\n")
+	} else {
+		sb.WriteString("env_key = \"OPENAI_API_KEY\"\n")
+	}
 	if wireAPI != "" {
 		fmt.Fprintf(&sb, "wire_api = %q\n", wireAPI)
 	}
 	if len(headers) > 0 {
 		fmt.Fprintf(&sb, "\n[model_providers.%s.http_headers]\n", name)
-		for k, v := range headers {
-			fmt.Fprintf(&sb, "%q = %q\n", k, v)
+		for _, k := range slices.Sorted(maps.Keys(headers)) {
+			fmt.Fprintf(&sb, "%q = %q\n", k, headers[k])
 		}
 	}
 	return sb.String()

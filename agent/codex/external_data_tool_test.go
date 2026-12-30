@@ -398,13 +398,13 @@ func TestResumedResearchThreadRestartsWhenExternalDataShapeChanges(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			write(tc.previous)
 			s.runtime.FirstVisitSearch, s.runtime.ResearchExternalData = tc.firstVisit, tc.enabled
-			if got := s.resumedResearchProfileChanged("", rollout); got != tc.wantChanged {
+			if got := s.resumedToolProfileChanged(readRolloutProfile(rollout)); got != tc.wantChanged {
 				t.Fatalf("changed = %v, want %v", got, tc.wantChanged)
 			}
 			// The marker this session would write is exactly what resume accepts.
 			s.runtime.DeveloperInstructions = "research"
 			write(s.baseInstructionsOverride())
-			if s.resumedResearchProfileChanged("", rollout) {
+			if s.resumedToolProfileChanged(readRolloutProfile(rollout)) {
 				t.Fatal("a thread created with the current shape reads as changed")
 			}
 			// Fenced application threads store the same base followed by the static sandbox note.
@@ -413,12 +413,12 @@ func TestResumedResearchThreadRestartsWhenExternalDataShapeChanges(t *testing.T)
 			s.shareFencedPromptPrefix(params, config)
 			s.permissionsProfile = ""
 			write(params["baseInstructions"].(string))
-			if s.resumedResearchProfileChanged("", rollout) {
+			if s.resumedToolProfileChanged(readRolloutProfile(rollout)) {
 				t.Fatal("a fenced thread created with the current shape reads as changed")
 			}
 			if tc.wantChanged {
 				write(tc.previous + "\n\n" + fencedSandboxNote + "\n")
-				if !s.resumedResearchProfileChanged("", rollout) {
+				if !s.resumedToolProfileChanged(readRolloutProfile(rollout)) {
 					t.Fatal("the sandbox note hid a real profile change")
 				}
 			}

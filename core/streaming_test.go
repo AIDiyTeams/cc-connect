@@ -184,7 +184,10 @@ func TestStreamPreview_FinishInPlace(t *testing.T) {
 	sp.appendText("Hello World")
 	time.Sleep(100 * time.Millisecond)
 
-	ok := sp.finish("Hello World Final", "")
+	ok, err := sp.finish("Hello World Final", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !ok {
 		t.Error("finish should return true when preview was active")
 	}
@@ -236,7 +239,10 @@ func TestStreamPreview_FreezeDeletesOnFinish(t *testing.T) {
 	// With degraded recovery, finish attempts UpdateMessage on the degraded
 	// preview. Since mockCleanerPlatform embeds mockUpdaterPlatform,
 	// UpdateMessage succeeds and finish returns true (recovered).
-	ok := sp.finish("Hello World Final", "")
+	ok, err := sp.finish("Hello World Final", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !ok {
 		t.Error("finish should return true when degraded recovery via UpdateMessage succeeds")
 	}
@@ -293,7 +299,10 @@ func TestStreamPreview_FinishKeepsPreviewWhenPlatformPrefersInPlaceFinalize(t *t
 	sp.appendText("Hello World")
 	time.Sleep(100 * time.Millisecond)
 
-	ok := sp.finish("Hello World Final", "")
+	ok, err := sp.finish("Hello World Final", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !ok {
 		t.Fatal("finish should return true when platform prefers in-place finalize")
 	}
@@ -354,7 +363,10 @@ func TestStreamPreview_FinishAppliesFooterEvenWhenBodyUnchanged(t *testing.T) {
 	// non-empty footer. The old short-circuit would skip the API call and
 	// silently drop the footer.
 	finalBody := "Hello World more"
-	ok := sp.finish(finalBody, "model · ctx 5%\n~/path")
+	ok, err := sp.finish(finalBody, "model · ctx 5%\n~/path")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !ok {
 		t.Fatal("finish should return true when footer was applied")
 	}
@@ -466,7 +478,10 @@ func TestStreamPreview_AppliesTransform(t *testing.T) {
 	sp.appendText("See /root/code/demo/src/app.ts:42")
 	time.Sleep(100 * time.Millisecond)
 
-	ok := sp.finish("Final /root/code/demo/src/app.ts:42", "")
+	ok, err := sp.finish("Final /root/code/demo/src/app.ts:42", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !ok {
 		t.Fatal("finish should succeed when preview is active")
 	}
@@ -480,5 +495,83 @@ func TestStreamPreview_AppliesTransform(t *testing.T) {
 	}
 	if got := msgs[len(msgs)-1]; got != "update:Final 📄 `src/app.ts:42`" {
 		t.Fatalf("final message = %q, want transformed final preview", got)
+	}
+}
+
+type failingStreamCompleter struct {
+	mockStatusFooterUpdater
+	completions int
+}
+
+func (p *failingStreamCompleter) CompleteStream(context.Context, any, string) error {
+	p.completions++
+	return context.DeadlineExceeded
+}
+
+func TestStreamPreviewFailedDoneIsNotDelivery(t *testing.T) {
+	for _, path := range []string{"update", "unchanged", "footer", "degraded"} {
+		t.Run(path, func(t *testing.T) {
+			p := &failingStreamCompleter{}
+			sp := newStreamPreview(DefaultStreamPreviewCfg(), p, "ctx", context.Background(), nil)
+			sp.previewMsgID = "preview"
+			footer := ""
+			switch path {
+			case "unchanged":
+				sp.lastSentText, sp.lastSentViaUpdate = "answer", true
+			case "footer":
+				footer = "model · high"
+			case "degraded":
+				sp.degraded = true
+			}
+			delivered, err := sp.finish("answer", footer)
+			if delivered || err != context.DeadlineExceeded || p.completions != 1 {
+				t.Fatalf("got delivered=%v err=%v completions=%d", delivered, err, p.completions)
+			}
+		})
+	}
+}
+
+type machineFinalSender struct {
+	stubMachineChannelPlatform
+	finalErr error
+	frames   []string
+}
+
+func (p *machineFinalSender) FinishStream(_ context.Context, _ any, text, _ string) error {
+	p.frames = append(p.frames, text)
+	return p.finalErr
+}
+
+func TestStreamFinalFailureNeverReplaysMachineAnswerAsChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		err                        error
+		wantDelivery, wantFallback bool
+	}{
+		{"cancelled", context.Canceled, false, false},
+		{"timeout", context.DeadlineExceeded, false, false},
+		{"delivered", nil, true, false},
+		{"unsupported", ErrNotSupported, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &machineFinalSender{finalErr: tc.err}
+			e := NewEngine("proj", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			defer e.cancel()
+			const key = "session"
+			session := e.sessions.GetOrCreateActive(key)
+			worker := newControllableSession("thread")
+			state := &interactiveState{agentSession: worker, platform: p, replyCtx: "llm-1"}
+			e.interactiveStates[key] = state
+			body := strings.Repeat("answer ", maxPlatformMessageLen)
+			body = strings.TrimSpace(body)
+			worker.events <- Event{Type: EventResult, Done: true, Content: body}
+			e.processInteractiveEvents(state, session, e.sessions, key, "m-1", time.Now(), nil, nil, state.replyCtx)
+			if len(p.frames) != 1 || p.frames[0] != body {
+				t.Fatalf("expected one intact frame, got %d frames", len(p.frames))
+			}
+			if (state.deliveredMessageID == "m-1") != tc.wantDelivery || (len(p.replies) != 0) != tc.wantFallback {
+				t.Fatalf("delivered=%q fallback replies=%d", state.deliveredMessageID, len(p.replies))
+			}
+		})
 	}
 }
