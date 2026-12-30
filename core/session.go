@@ -537,6 +537,21 @@ func (sm *SessionManager) GetSessionName(agentSessionID string) string {
 	return sm.sessionNames[agentSessionID]
 }
 
+// cachedReplyTitle is optional decoration. Never wait behind a store update
+// or ask an agent to enumerate its history just to deliver a finished answer.
+func (sm *SessionManager) cachedReplyTitle(session *Session) string {
+	if sm == nil || session == nil || !session.mu.TryLock() {
+		return ""
+	}
+	id, private := session.AgentSessionID, session.noHistory
+	session.mu.Unlock()
+	if private || id == "" || !sm.mu.TryRLock() {
+		return ""
+	}
+	defer sm.mu.RUnlock()
+	return sm.sessionNames[id]
+}
+
 // UpdateUserMeta updates the human-readable metadata for a session key.
 // Only non-empty fields are applied (merge behavior).
 func (sm *SessionManager) UpdateUserMeta(sessionKey, userName, chatName string) {
@@ -946,7 +961,7 @@ func (sm *SessionManager) PruneDuplicateSessions(mergeHistory bool) PruneResult 
 	defer sm.lockForUpdate()()
 
 	// Group sessions by baseChat
-	chatSessions := make(map[string][]*Session) // baseChat -> sessions
+	chatSessions := make(map[string][]*Session)  // baseChat -> sessions
 	sessionToBaseChat := make(map[string]string) // session.ID -> baseChat
 
 	for userKey, sessionIDs := range sm.userSessions {

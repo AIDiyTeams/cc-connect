@@ -392,7 +392,7 @@ func prepareSubscriptionHome(home string) error {
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("codex: read subscription config: %w", err)
 	}
-	return writeFileAtomic(path, []byte(subscriptionConfig(string(global), string(existing))), 0o600)
+	return syncPrivateConfig(path, existing, subscriptionConfig(string(global), string(existing)))
 }
 
 // subscriptionConfig is the machine's host-managed config without any model

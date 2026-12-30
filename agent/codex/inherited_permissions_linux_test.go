@@ -50,7 +50,7 @@ func TestFencedInheritanceLegacySkillsCannotBypassSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CODEX_HOME", global)
-	if err := ensureCodexHomeInheritedConfig(home, "brand", current); err != nil {
+	if err := ensureCodexHomeInheritedConfig(home, "brand", current, providerOverride{}); err != nil {
 		t.Fatal(err)
 	}
 	security, err := workspaceSecurityStartupArgs("brand", brand, scratch, "", current, filepath.Join(current, "skills", "excluded"))

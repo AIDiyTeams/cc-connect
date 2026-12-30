@@ -42,7 +42,7 @@ base_url = "https://example.invalid"
 		t.Fatal(err)
 	}
 	for _, skills := range []string{current, filepath.Join(t.TempDir(), "next-skills")} {
-		if err := ensureCodexHomeInheritedConfig(home, "brand", skills); err != nil {
+		if err := ensureCodexHomeInheritedConfig(home, "brand", skills, providerOverride{}); err != nil {
 			t.Fatal(err)
 		}
 		data, err := os.ReadFile(filepath.Join(home, "config.toml"))
@@ -81,7 +81,7 @@ func TestFencedInheritanceRejectsMissingProfileAndRelativeSkills(t *testing.T) {
 	}
 	global := t.TempDir()
 	t.Setenv("CODEX_HOME", global)
-	if err := ensureCodexHomeInheritedConfig(global, "brand", t.TempDir()); err == nil || !strings.Contains(err.Error(), "private codex home") {
+	if err := ensureCodexHomeInheritedConfig(global, "brand", t.TempDir(), providerOverride{}); err == nil || !strings.Contains(err.Error(), "private codex home") {
 		t.Fatalf("fenced host home should fail closed, got %v", err)
 	}
 }

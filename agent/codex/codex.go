@@ -504,15 +504,20 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 			codexHome = home
 		}
 	}
-	// Inherit global config.toml + auth.json into per-user codex_home so the
-	// host's provider/cc-switch configuration is available without re-declaring
-	// providers in every cc-connect project. ensureCodexProviderConfig below
-	// can still upsert per-session overrides on top of the inherited baseline.
+	auth := inheritProviderAuth
+	if provName != "" && provAPIKey != "" {
+		auth = providerEnvAuth
+		if permissionsProfile != "" {
+			auth = providerFileAuth
+		}
+	}
+	provider := newProviderOverride(provName, baseURL, provWireAPI, provHeaders, auth)
+	// Inherit the host's configuration with any per-session provider overrides.
 	// Nothing is written into the person's own ~/.codex: such a session passes
 	// Tomako's tools, rules and skills when it starts (appserver_session.go).
 	// A Claude plan home is claude's alone: Tomako's rules, skills and MCP
 	// servers reach it when the session starts (agent/claudeplan).
-	if codexHome != "" && (subscription == nil || !subscription.own && !subscription.claude()) {
+	if subscription == nil || (codexHome != "" && !subscription.own && !subscription.claude()) {
 		sharedSkillsDir := strings.TrimSpace(envValue(extraEnv, "SKILLS_OL_DIR"))
 		if sharedSkillsDir == "" {
 			sharedSkillsDir = strings.TrimSpace(os.Getenv("SKILLS_OL_DIR"))
@@ -526,13 +531,13 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 			if err := prepareSubscriptionHome(codexHome); err != nil {
 				return nil, err
 			}
-		} else if err := ensureCodexHomeInheritedConfig(codexHome, permissionsProfile, grantedSkillsDir); err != nil {
+		} else if err := ensureCodexHomeInheritedConfig(codexHome, permissionsProfile, grantedSkillsDir, provider); err != nil {
 			if permissionsProfile != "" {
 				return nil, fmt.Errorf("codex: cannot start fenced session: %w", err)
 			}
 			slog.Warn("codex: failed to inherit global config into per-user codex_home", "codex_home", codexHome, "error", err)
 		}
-		if localMachine != nil {
+		if localMachine != nil && codexHome != "" {
 			if err := linkPlatformSkills(codexHome, sharedSkillsDir); err != nil {
 				slog.Warn("codex: failed to link the app's platform skills", "codex_home", codexHome, "error", err)
 			}
@@ -551,10 +556,10 @@ func (a *Agent) StartSessionWithRuntime(ctx context.Context, sessionID string, r
 	}
 
 	if provName != "" {
-		if err := ensureCodexProviderConfig(codexHome, provName, baseURL, provWireAPI, provHeaders); err != nil {
-			slog.Warn("codex: failed to write provider config", "provider", provName, "error", err)
-		}
 		if err := ensureCodexAuth(codexHome, provAPIKey); err != nil {
+			if auth == providerFileAuth {
+				return nil, err
+			}
 			slog.Warn("codex: failed to write auth.json", "provider", provName, "error", err)
 		}
 	}
@@ -635,7 +640,10 @@ func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
 	return os.Remove(path)
 }
 
-func (a *Agent) Stop() error { return nil }
+func (a *Agent) Stop() error {
+	researchWorkers.drain(a.GetWorkDir())
+	return nil
+}
 
 // SetMode changes the approval mode for future sessions.
 func (a *Agent) SetMode(mode string) {

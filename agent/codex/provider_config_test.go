@@ -11,9 +11,9 @@ import (
 func TestEnsureCodexProviderConfig_CreatesNewFile(t *testing.T) {
 	home := filepath.Join(t.TempDir(), ".codex")
 
-	err := ensureCodexProviderConfig(home, "shengsuanyun",
+	err := ensureCodexProviderConfig(home, "", newProviderOverride("shengsuanyun",
 		"https://router.shengsuanyun.com/api/v1", "responses",
-		map[string]string{"HTTP-Referer": "https://openai.com/zh-Hans-CN/codex/", "X-Title": "CodeX"})
+		map[string]string{"HTTP-Referer": "https://openai.com/zh-Hans-CN/codex/", "X-Title": "CodeX"}, providerEnvAuth))
 	if err != nil {
 		t.Fatalf("ensureCodexProviderConfig: %v", err)
 	}
@@ -59,8 +59,8 @@ key = "value"
 		t.Fatal(err)
 	}
 
-	err := ensureCodexProviderConfig(home, "shengsuanyun",
-		"https://router.shengsuanyun.com/api/v1", "responses", nil)
+	err := ensureCodexProviderConfig(home, "", newProviderOverride("shengsuanyun",
+		"https://router.shengsuanyun.com/api/v1", "responses", nil, providerEnvAuth))
 	if err != nil {
 		t.Fatalf("ensureCodexProviderConfig: %v", err)
 	}
@@ -91,7 +91,7 @@ key = "value"
 func TestEnsureCodexProviderConfig_DefaultEnvKey(t *testing.T) {
 	home := filepath.Join(t.TempDir(), ".codex")
 
-	err := ensureCodexProviderConfig(home, "dmxapi", "https://www.dmxapi.cn/v1", "responses", nil)
+	err := ensureCodexProviderConfig(home, "", newProviderOverride("dmxapi", "https://www.dmxapi.cn/v1", "responses", nil, providerEnvAuth))
 	if err != nil {
 		t.Fatalf("ensureCodexProviderConfig: %v", err)
 	}
@@ -127,7 +127,7 @@ env_key = "OTHER_KEY"
 		t.Fatal(err)
 	}
 
-	err := ensureCodexProviderConfig(home, "shengsuanyun", "", "responses", nil)
+	err := ensureCodexProviderConfig(home, "", newProviderOverride("shengsuanyun", "", "responses", nil, providerEnvAuth))
 	if err != nil {
 		t.Fatalf("ensureCodexProviderConfig: %v", err)
 	}
@@ -147,7 +147,7 @@ env_key = "OTHER_KEY"
 }
 
 func TestEnsureCodexProviderConfig_SkipsWhenEmpty(t *testing.T) {
-	err := ensureCodexProviderConfig("", "", "", "", nil)
+	err := ensureCodexProviderConfig("", "", newProviderOverride("", "", "", nil, providerEnvAuth))
 	if err != nil {
 		t.Fatalf("unexpected error for empty name: %v", err)
 	}
@@ -255,7 +255,7 @@ func TestFencedConfigReadFailureDoesNotReuseStalePermissions(t *testing.T) {
 			if err := os.WriteFile(local, stale, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			err := ensureCodexHomeInheritedConfig(workspaceHome, "tomako-brand-fence", t.TempDir())
+			err := ensureCodexHomeInheritedConfig(workspaceHome, "tomako-brand-fence", t.TempDir(), providerOverride{})
 			if err == nil || !strings.Contains(err.Error(), "read global permission config") {
 				t.Fatalf("must report unreadable authoritative permissions, got %v", err)
 			}
@@ -298,10 +298,10 @@ trust_level = "trusted"
 	if err := os.WriteFile(filepath.Join(globalHome, "config.toml"), []byte(globalConfig), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureCodexHomeInheritedConfig(perWorkspaceHome, "tomako-brand-fence", sharedSkillsDir); err != nil {
+	if err := ensureCodexHomeInheritedConfig(perWorkspaceHome, "tomako-brand-fence", sharedSkillsDir, providerOverride{}); err != nil {
 		t.Fatalf("ensureCodexHomeInheritedConfig() error = %v", err)
 	}
-	if err := ensureCodexHomeInheritedConfig(perWorkspaceHome, "tomako-brand-fence", sharedSkillsDir); err != nil {
+	if err := ensureCodexHomeInheritedConfig(perWorkspaceHome, "tomako-brand-fence", sharedSkillsDir, providerOverride{}); err != nil {
 		t.Fatalf("ensureCodexHomeInheritedConfig() second call error = %v", err)
 	}
 
@@ -365,7 +365,7 @@ func TestWorkspaceCatalogStaysAtTOMLRootAfterRepeatedProviderSync(t *testing.T) 
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if err := ensureCodexHomeInheritedConfig(per, "", ""); err != nil {
+		if err := ensureCodexHomeInheritedConfig(per, "", "", providerOverride{}); err != nil {
 			t.Fatal(err)
 		}
 		data, err := os.ReadFile(path)

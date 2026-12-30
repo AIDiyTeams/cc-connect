@@ -102,105 +102,105 @@ type bridgeReplyCtx struct {
 	// PreviewHandle is the platform-side streaming message id (from preview_ack
 	// or a synthetic id for token_stream auto-ack). ReplyCtx must stay as the
 	// original routing key (e.g. cmsg-… / llm-…) so adapters can fan out events.
-	PreviewHandle  string `json:"-"`
-	lastStreamText string `json:"-"` // last full_text sent via reply_stream (for delta)
-	tokenStream    bool   `json:"-"` // adapter declared token_stream → tight flush
-	// status is structured reply footer (ctx/effort/session); never inlined into content.
-	status      map[string]any `json:"-"`
-	sessionName string         `json:"-"` // Codex/custom session display name
+	PreviewHandle               string `json:"-"`
+	lastStreamText              string `json:"-"` // last full_text sent via reply_stream (for delta)
+	tokenStream                 bool   `json:"-"` // adapter declared token_stream → tight flush
+	isolated                    bool
+	progressStyle               string
+	supportsProgressCardPayload bool
 
-	progressStyle               string `json:"-"`
-	supportsProgressCardPayload bool   `json:"-"`
-
-	// Token usage from the agent turn (set by engine before reply is sent).
-	// Preview handles are shallow copies of this context; keep the usage state
-	// shared so completion frames emitted through a preview handle carry the
-	// same usage captured on the original reply context.
-	usage          *bridgeTokenUsage     `json:"-"`
-	responseSource *bridgeResponseSource `json:"-"`
+	// Each turn owns one metadata record. Preview handles share the record,
+	// but carry their own preview ID and delta cursor.
+	meta *bridgeReplyMetadata
 }
 
-// Shared with preview handles. Once unclassified text enters a response, it
-// cannot be promoted to a native final answer by a later classified chunk.
-type bridgeResponseSource struct {
+type bridgeReplyMetadata struct {
 	mu           sync.Mutex
-	unclassified bool
 	native       bool
+	unclassified bool
 	finalItems   []string
+	status       map[string]any
+	inputTokens  int
+	outputTokens int
+	sessionName  string
+	completedAt  time.Time
 }
 
 func (rc *bridgeReplyCtx) ObserveResponseSource(source string) {
-	if rc.responseSource == nil {
-		rc.responseSource = &bridgeResponseSource{}
-	}
-	rc.responseSource.mu.Lock()
-	defer rc.responseSource.mu.Unlock()
+	m := rc.meta
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// An unclassified chunk prevents later promotion to a native answer.
 	if source == "native_final" {
-		rc.responseSource.native = true
+		m.native = true
 	} else {
-		rc.responseSource.unclassified = true
+		m.unclassified = true
 	}
 }
 
-// Final item IDs travel with the answer snapshot, so the receiver retires a
-// provisional note only when it also receives the answer that replaces it.
+// Final IDs retire provisional messages only with their replacement text.
 func (rc *bridgeReplyCtx) ObserveFinalResponseItem(id string) {
-	if rc.responseSource == nil {
-		rc.responseSource = &bridgeResponseSource{}
-	}
-	rc.responseSource.mu.Lock()
-	defer rc.responseSource.mu.Unlock()
-	for _, existing := range rc.responseSource.finalItems {
+	m := rc.meta
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.finalItems {
 		if existing == id {
 			return
 		}
 	}
-	rc.responseSource.finalItems = append(rc.responseSource.finalItems, id)
+	m.finalItems = append(m.finalItems, id)
 }
 
-func attachResponseSource(payload map[string]any, rc *bridgeReplyCtx) {
-	if rc.responseSource == nil {
+func (rc *bridgeReplyCtx) setResult(at time.Time, input, output int, title string) {
+	m := rc.meta
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.completedAt, m.inputTokens, m.outputTokens = at, input, output
+	m.sessionName = strings.TrimSpace(title)
+}
+
+func (rc *bridgeReplyCtx) setFooter(footer string) {
+	status := parseBridgeStatusFooter(footer)
+	rc.meta.mu.Lock()
+	rc.meta.status = status
+	rc.meta.mu.Unlock()
+}
+
+// Freeze one frame. The outbox may retain it beyond this turn, so never
+// expose the live slices or footer map to an adapter or retry.
+func (rc *bridgeReplyCtx) attachMetadata(payload map[string]any, done bool) {
+	m := rc.meta
+	if m == nil {
 		return
 	}
-	rc.responseSource.mu.Lock()
-	defer rc.responseSource.mu.Unlock()
-	if len(rc.responseSource.finalItems) > 0 {
-		payload["finalized_item_ids"] = append([]string(nil), rc.responseSource.finalItems...)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.finalItems) > 0 {
+		payload["finalized_item_ids"] = append([]string(nil), m.finalItems...)
 	}
-	if rc.responseSource.native && !rc.responseSource.unclassified {
+	if m.native && !m.unclassified {
 		payload["response_source"] = "native_final"
 	}
-}
-
-type bridgeTokenUsage struct {
-	inputTokens  int
-	outputTokens int
-	set          bool
-}
-
-// SetUsage is called by the engine to attach token usage before sending the reply.
-func (rc *bridgeReplyCtx) SetUsage(inputTokens, outputTokens int) {
-	if rc == nil {
+	if !done {
 		return
 	}
-	if rc.usage == nil {
-		rc.usage = &bridgeTokenUsage{}
+	if m.inputTokens > 0 || m.outputTokens > 0 {
+		payload["usage"] = map[string]any{
+			"input_tokens":  m.inputTokens,
+			"output_tokens": m.outputTokens,
+			"total_tokens":  m.inputTokens + m.outputTokens,
+		}
 	}
-	rc.usage.inputTokens = inputTokens
-	rc.usage.outputTokens = outputTokens
-	rc.usage.set = true
-}
-
-func (rc *bridgeReplyCtx) tokenUsage() (inputTokens, outputTokens int, set bool) {
-	if rc == nil || rc.usage == nil {
-		return 0, 0, false
+	if len(m.status) > 0 || m.sessionName != "" {
+		status := make(map[string]any, len(m.status)+1)
+		for k, v := range m.status {
+			status[k] = v
+		}
+		if m.sessionName != "" {
+			status["session_name"] = m.sessionName
+		}
+		payload["status"] = status
 	}
-	return rc.usage.inputTokens, rc.usage.outputTokens, rc.usage.set
-}
-
-// SetSessionName attaches the human-readable session title (Codex summary / custom name).
-func (rc *bridgeReplyCtx) SetSessionName(name string) {
-	rc.sessionName = strings.TrimSpace(name)
 }
 
 func (rc *bridgeReplyCtx) progressStyleHint() string {
@@ -868,18 +868,8 @@ func (bp *BridgePlatform) Reply(ctx context.Context, replyCtx any, content strin
 		"content":     content,
 		"format":      "text",
 	}
-	// Include token usage if set by engine
-	inputTokens, outputTokens, usageSet := rc.tokenUsage()
-	if usageSet && (inputTokens > 0 || outputTokens > 0) {
-		payload["usage"] = map[string]any{
-			"input_tokens":  inputTokens,
-			"output_tokens": outputTokens,
-			"total_tokens":  inputTokens + outputTokens,
-		}
-	}
-	attachBridgeStatus(payload, rc)
-	attachResponseSource(payload, rc)
-	return bp.server.sendToAdapter(rc.Platform, payload)
+	rc.attachMetadata(payload, true)
+	return bp.server.sendReplyFrame(rc, payload, true)
 }
 
 func (bp *BridgePlatform) Send(ctx context.Context, replyCtx any, content string) error {
@@ -893,7 +883,7 @@ func (bp *BridgePlatform) SendWithStatusFooter(ctx context.Context, replyCtx any
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context")
 	}
-	rc.status = parseBridgeStatusFooter(footer)
+	rc.setFooter(footer)
 	return bp.Reply(ctx, replyCtx, content)
 }
 
@@ -904,7 +894,7 @@ func (bp *BridgePlatform) UpdateMessageWithStatusFooter(ctx context.Context, rep
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context")
 	}
-	rc.status = parseBridgeStatusFooter(footer)
+	rc.setFooter(footer)
 	return bp.UpdateMessage(ctx, replyCtx, content)
 }
 
@@ -958,30 +948,6 @@ func parseBridgeStatusFooter(footer string) map[string]any {
 
 var ctxPctRe = regexp.MustCompile(`\[ctx:\s*~?(\d+)%\]`)
 
-func attachBridgeStatus(payload map[string]any, rc *bridgeReplyCtx) {
-	if rc == nil {
-		return
-	}
-	status := rc.status
-	if status == nil {
-		status = map[string]any{}
-	} else {
-		// shallow copy so we don't mutate shared map unexpectedly
-		cp := make(map[string]any, len(status)+2)
-		for k, v := range status {
-			cp[k] = v
-		}
-		status = cp
-	}
-	if rc.sessionName != "" {
-		status["session_name"] = rc.sessionName
-	}
-	if len(status) == 0 {
-		return
-	}
-	payload["status"] = status
-}
-
 func (bp *BridgePlatform) ReconstructReplyCtx(sessionKey string) (any, error) {
 	platform := bp.server.platformFromSessionKey(sessionKey)
 	if platform == "" {
@@ -1003,9 +969,9 @@ func (bp *BridgePlatform) ReconstructReplyCtx(sessionKey string) (any, error) {
 
 func newBridgeReplyCtx(a *bridgeAdapter, sessionKey, replyCtx string) *bridgeReplyCtx {
 	rc := &bridgeReplyCtx{
-		responseSource: &bridgeResponseSource{},
-		SessionKey:     sessionKey,
-		ReplyCtx:       replyCtx,
+		meta:       &bridgeReplyMetadata{},
+		SessionKey: sessionKey,
+		ReplyCtx:   replyCtx,
 	}
 	if a == nil {
 		return rc
@@ -1086,14 +1052,7 @@ func cloneBridgeReplyCtx(rc *bridgeReplyCtx) *bridgeReplyCtx {
 	if rc == nil {
 		return nil
 	}
-	if rc.usage == nil {
-		rc.usage = &bridgeTokenUsage{}
-	}
 	out := *rc
-	if rc.responseSource == nil {
-		rc.responseSource = &bridgeResponseSource{}
-	}
-	out.responseSource = rc.responseSource
 	return &out
 }
 
@@ -1320,42 +1279,101 @@ func (bp *BridgePlatform) CompleteStream(ctx context.Context, replyCtx any, cont
 		return fmt.Errorf("bridge: invalid reply context")
 	}
 	a := bp.server.adapterFor(rc.Platform)
-	if a == nil || !(a.capabilities["preview"] || a.capabilities["token_stream"] || a.capabilities["update_message"]) {
+	if a == nil {
+		return fmt.Errorf("bridge: adapter %q not connected", rc.Platform)
+	}
+	if !(a.capabilities["preview"] || a.capabilities["token_stream"] || a.capabilities["update_message"]) {
 		return nil
 	}
 	return bp.sendReplyStream(rc, content, true)
 }
 
+// One observation per terminal delivery, even when the same frozen frame
+// needs several attempts. A queued or written frame is not a Portal commit.
+type bridgeDelivery struct {
+	completedAt, firstAttempt      time.Time
+	lockWait, write, reconnectWait time.Duration
+	attempts                       int
+	written                        bool
+}
+
+func (rc *bridgeReplyCtx) startDelivery() bridgeDelivery {
+	d := bridgeDelivery{firstAttempt: time.Now()}
+	if rc.meta != nil {
+		rc.meta.mu.Lock()
+		d.completedAt = rc.meta.completedAt
+		rc.meta.mu.Unlock()
+	}
+	return d
+}
+
+// Caller holds the adapter write lock. Only a successful socket write is
+// counted as written, including after an earlier failed attempt.
+func (d *bridgeDelivery) writeLocked(conn *websocket.Conn, frame any) error {
+	start := time.Now()
+	err := conn.WriteJSON(frame)
+	d.write += time.Since(start)
+	d.written = err == nil
+	return err
+}
+
+func (d *bridgeDelivery) report(err error) {
+	if d.completedAt.IsZero() {
+		return
+	}
+	outcome := "queued"
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		outcome = "cancelled"
+	case err != nil:
+		outcome = "failed"
+	case d.written:
+		outcome = "written"
+	}
+	slog.Info("bridge: final delivery", "outcome", outcome, "attempts", d.attempts,
+		"prepare", d.firstAttempt.Sub(d.completedAt), "write_lock_wait", d.lockWait,
+		"write", d.write, "reconnect_wait", d.reconnectWait, "total", time.Since(d.completedAt))
+}
+
+var errBridgeWriterBusy = errors.New("bridge: adapter writer busy")
+
 // FinishStream retains the completed token-stream answer through a short
 // backend restart. No model request is replayed. This also covers an outage
 // before the first preview, where the normal fallback would split stage JSON.
-func (bp *BridgePlatform) FinishStream(ctx context.Context, replyCtx any, content, statusFooter string) error {
+func (bp *BridgePlatform) FinishStream(ctx context.Context, replyCtx any, content, statusFooter string) (err error) {
 	rc, ok := replyCtx.(*bridgeReplyCtx)
 	if !ok || !rc.tokenStream {
 		return ErrNotSupported
 	}
 	if statusFooter != "" {
-		rc.status = parseBridgeStatusFooter(statusFooter)
+		rc.setFooter(statusFooter)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	payload := replyStreamPayload(rc, content, true)
+	d := rc.startDelivery()
+	defer func() { d.report(err) }()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	for {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("bridge: final delivery interrupted: %w", err)
-		}
-		if err := bp.server.sendFinalToAdapter(ctx, rc.Platform, payload); err == nil {
+	for ctx.Err() == nil {
+		d.attempts++
+		err = bp.server.sendFinalToAdapter(ctx, rc.Platform, payload, &d)
+		if err == nil {
 			rc.lastStreamText = content
 			return nil
 		}
+		wait := time.Now()
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("bridge: final delivery interrupted: %w", ctx.Err())
 		case <-ticker.C:
 		}
+		if err == errBridgeWriterBusy {
+			d.lockWait += time.Since(wait)
+		} else {
+			d.reconnectWait += time.Since(wait)
+		}
 	}
+	return fmt.Errorf("bridge: final delivery interrupted: %w", ctx.Err())
 }
 
 // KeepPreviewOnFinish keeps the streaming message; Java adapters render the
@@ -1372,7 +1390,7 @@ func (rc *bridgeReplyCtx) StreamPreviewOverrides() (intervalMs, minDeltaChars, m
 }
 
 func (bp *BridgePlatform) sendReplyStream(rc *bridgeReplyCtx, content string, done bool) error {
-	if err := bp.server.sendToAdapter(rc.Platform, replyStreamPayload(rc, content, done)); err != nil {
+	if err := bp.server.sendReplyFrame(rc, replyStreamPayload(rc, content, done), done); err != nil {
 		return err
 	}
 	rc.lastStreamText = content
@@ -1397,24 +1415,13 @@ func replyStreamPayload(rc *bridgeReplyCtx, content string, done bool) map[strin
 	if previewHandle != "" {
 		payload["preview_handle"] = previewHandle
 	}
-	inputTokens, outputTokens, usageSet := rc.tokenUsage()
-	if done && usageSet && (inputTokens > 0 || outputTokens > 0) {
-		payload["usage"] = map[string]any{
-			"input_tokens":  inputTokens,
-			"output_tokens": outputTokens,
-			"total_tokens":  inputTokens + outputTokens,
-		}
-	}
-	if done {
-		attachBridgeStatus(payload, rc)
-	}
-	attachResponseSource(payload, rc)
+	rc.attachMetadata(payload, done)
 	return payload
 }
 
 // Final delivery never waits indefinitely behind a stalled writer or socket.
 // A failed socket is retired so the next attempt uses the registered replacement.
-func (bs *BridgeServer) sendFinalToAdapter(ctx context.Context, platform string, payload map[string]any) error {
+func (bs *BridgeServer) sendFinalToAdapter(ctx context.Context, platform string, payload map[string]any, d *bridgeDelivery) error {
 	a := bs.getAdapter(platform)
 	if a == nil {
 		if bs.holdsFor(platform) && bs.outbox.keep(platform, payload) {
@@ -1426,7 +1433,7 @@ func (bs *BridgeServer) sendFinalToAdapter(ctx context.Context, platform string,
 		return nil
 	}
 	if !a.writeMu.TryLock() {
-		return fmt.Errorf("bridge: adapter writer busy")
+		return errBridgeWriterBusy
 	}
 	defer a.writeMu.Unlock()
 	deadline := time.Now().Add(10 * time.Second)
@@ -1436,7 +1443,7 @@ func (bs *BridgeServer) sendFinalToAdapter(ctx context.Context, platform string,
 	if err := a.conn.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
-	if err := a.conn.WriteJSON(payload); err != nil {
+	if err := d.writeLocked(a.conn, payload); err != nil {
 		_ = a.conn.Close()
 		return err
 	}
@@ -1747,6 +1754,14 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 		previewRequests: make(map[string]chan string),
 	}
 
+	// team_coordination_tool_v1: a runtime cmo_api gives the Agent the typed
+	// tomako_team_coordination tool, so Portal may name it in the prompt.
+	// execution_profile_v1: an unattended runtime gets no tool that waits on a person.
+	// platform_doc:<name>: the shared platform documents this runtime can read.
+	runtimeCaps := append([]string{"interaction_text_v1", "turn_steer_v1", "authority_rotation_v1", "output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1",
+		"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1", turnResumeRuntimeCapability,
+		turnRedeliveryDedupeCapability, desktopTurnSync, "turn_priority_v1"}, platformDocCapabilities()...)
+
 	bs.mu.Lock()
 	if old, exists := bs.adapters[reg.Platform]; exists {
 		old.conn.Close()
@@ -1760,14 +1775,8 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 
 	if err := writeJSON(conn, &adapter.writeMu, map[string]any{
 		"type": "register_ack", "ok": true,
-		// team_coordination_tool_v1: a runtime cmo_api gives the Agent the typed
-		// tomako_team_coordination tool, so Portal may name it in the prompt.
-		// execution_profile_v1: an unattended runtime gets no tool that waits on a person.
-		// platform_doc:<name>: the shared platform documents this runtime can read.
-		"runtime_capabilities": append([]string{"interaction_text_v1", "turn_steer_v1", "authority_rotation_v1", "output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1",
-			"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1", turnResumeRuntimeCapability,
-			turnRedeliveryDedupeCapability, desktopTurnSync}, platformDocCapabilities()...),
-		"instance_id": bs.instanceID,
+		"runtime_capabilities": runtimeCaps,
+		"instance_id":          bs.instanceID,
 	}); err != nil {
 		slog.Debug("bridge: write register ack failed", "error", err)
 		return
@@ -1998,6 +2007,7 @@ func (a *bridgeAdapter) handleMessage(raw json.RawMessage) {
 		a.server.handBack.keep(a.platform, m.ReplyCtx, raw)
 	}
 
+	rc := newBridgeReplyCtx(a, m.SessionKey, m.ReplyCtx)
 	msg := &Message{
 		SessionKey: m.SessionKey,
 		Platform:   a.platform,
@@ -2006,9 +2016,10 @@ func (a *bridgeAdapter) handleMessage(raw json.RawMessage) {
 		UserName:   m.UserName,
 		Content:    m.Content,
 		Runtime:    normalizeSessionRuntime(m.Runtime),
-		ReplyCtx:   newBridgeReplyCtx(a, m.SessionKey, m.ReplyCtx),
+		ReplyCtx:   rc,
 	}
-	msg.ReplyCtx.(*bridgeReplyCtx).TurnNo = msg.Runtime.TurnNo
+	rc.TurnNo = msg.Runtime.TurnNo
+	rc.isolated = msg.Runtime.IsolationKey != ""
 	// Older control planes duplicate trusted runtime values as leading prompt
 	// markers. Remove only exact matches before routing slash Skills. Runtime
 	// authority is never inferred from this text; legacy agents get the markers
@@ -2685,13 +2696,28 @@ func (bs *BridgeServer) holdsFor(platform string) bool {
 // adapter is away or its write fails, and sent when it registers again
 // (bridge_outbox.go); that counts as sent. Other adapters are unchanged.
 func (bs *BridgeServer) sendToAdapter(platform string, msg map[string]any) error {
+	return bs.writeToAdapter(platform, msg, nil)
+}
+
+func (bs *BridgeServer) sendReplyFrame(rc *bridgeReplyCtx, msg map[string]any, done bool) error {
+	if !done {
+		return bs.sendToAdapter(rc.Platform, msg)
+	}
+	d := rc.startDelivery()
+	d.attempts = 1
+	err := bs.writeToAdapter(rc.Platform, msg, &d)
+	d.report(err)
+	return err
+}
+
+func (bs *BridgeServer) writeToAdapter(platform string, msg map[string]any, d *bridgeDelivery) error {
 	defer bs.handBack.ended(platform, msg)
 	bs.mu.RLock()
-	a, ok := bs.adapters[platform]
+	a := bs.adapters[platform]
 	departed := bs.departed[platform]
 	bs.mu.RUnlock()
-	if !ok {
-		if departed != nil && departed.holdsEvents() && bs.outbox.keep(platform, msg) {
+	if a == nil {
+		if departed.holdsEvents() && bs.outbox.keep(platform, msg) {
 			return nil
 		}
 		return fmt.Errorf("bridge: adapter %q not connected", platform)
@@ -2699,7 +2725,17 @@ func (bs *BridgeServer) sendToAdapter(platform string, msg map[string]any) error
 	if a.holdsEvents() && bs.outbox.keepBehindFlush(platform, msg) {
 		return nil
 	}
-	err := writeJSON(a.conn, &a.writeMu, forAdapter(a, msg))
+	frame := forAdapter(a, msg)
+	var err error
+	if d == nil {
+		err = writeJSON(a.conn, &a.writeMu, frame)
+	} else {
+		wait := time.Now()
+		a.writeMu.Lock()
+		d.lockWait = time.Since(wait)
+		err = d.writeLocked(a.conn, frame)
+		a.writeMu.Unlock()
+	}
 	if err != nil && a.holdsEvents() && bs.outbox.keep(platform, msg) {
 		slog.Warn("bridge: event held for the adapter's return", "platform", platform, "type", msg["type"], "error", err)
 		return nil

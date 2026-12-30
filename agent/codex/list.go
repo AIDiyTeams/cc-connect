@@ -171,13 +171,17 @@ func parseCodexSessionFile(path, filterCwd string) *core.AgentSessionInfo {
 func findSessionFile(sessionID, codexHome string) string {
 	sessionsDir := filepath.Join(resolveCodexHomeDir(codexHome), "sessions")
 
+	if sessionID == "" {
+		return ""
+	}
 	var found string
-	_ = filepath.Walk(sessionsDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || found != "" {
+	_ = filepath.WalkDir(sessionsDir, func(path string, info os.DirEntry, err error) error {
+		if err != nil || info.IsDir() {
 			return nil
 		}
-		if strings.Contains(filepath.Base(path), sessionID) {
+		if strings.Contains(info.Name(), sessionID) {
 			found = path
+			return filepath.SkipAll
 		}
 		return nil
 	})

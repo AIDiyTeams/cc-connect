@@ -147,7 +147,7 @@ func register(t *testing.T, conn *websocket.Conn, platform string, caps []string
 	}
 	capsOut, _ := ack["runtime_capabilities"].([]any)
 	for _, required := range []string{"output_schema_v1", "turn_budget_v1", "team_coordination_tool_v1", "execution_profile_v1", "external_isolation_v1", "turn_steer_v1", "interaction_text_v1", "authority_rotation_v1",
-		"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1", turnRedeliveryDedupeCapability} {
+		"sealed_session_v1", "skill_allowlist_v1", "session_purge_v1", "forget_conversation_v1", turnRedeliveryDedupeCapability, "turn_priority_v1"} {
 		found := false
 		for _, capability := range capsOut {
 			if capability == required {
@@ -1634,7 +1634,7 @@ func TestBridge_LlmTaskWithoutTokenStreamKeepsCoarseUpdateMessage(t *testing.T) 
 	// The engine learns token usage only when the terminal agent event arrives,
 	// after the preview handle has already been cloned. The done frame must see
 	// that late usage update through the shared reply context state.
-	rc.SetUsage(120, 30)
+	rc.setResult(time.Now(), 120, 30, "")
 
 	if err := bp.UpdateMessage(context.Background(), handle, "Hi there"); err != nil {
 		t.Fatalf("UpdateMessage: %v", err)
@@ -1752,13 +1752,13 @@ func TestBridge_SessionNameInStatus(t *testing.T) {
 
 	bp := bs.NewPlatform("proj")
 	rc := newBridgeReplyCtx(bs.getAdapter("java-backend"), "java-backend:tn:1:project:p1", "cmsg-sn")
-	rc.SetSessionName("Greeting & product ideas")
 	handle, err := bp.SendPreviewStart(context.Background(), rc, "Hi")
 	if err != nil {
 		t.Fatalf("SendPreviewStart: %v", err)
 	}
 	_ = readMsg(t, conn)
 
+	rc.setResult(time.Now(), 12, 5, "Greeting & product ideas")
 	footer := "[ctx: ~6%] · deepseek-v4-flash · medium · ~/workspaces/user-6"
 	if err := bp.UpdateMessageWithStatusFooter(context.Background(), handle, "Hi", footer); err != nil {
 		t.Fatalf("UpdateMessageWithStatusFooter: %v", err)
@@ -1916,20 +1916,20 @@ func TestBridgeReplySourceRequiresEveryChunkToBeNativeAndSurvivesPreviewClone(t 
 	preview := cloneBridgeReplyCtx(rc)
 	rc.ObserveResponseSource("native_final")
 	payload := map[string]any{}
-	attachResponseSource(payload, preview)
+	preview.attachMetadata(payload, false)
 	if payload["response_source"] != "native_final" {
 		t.Fatalf("preview lost provenance: %#v", payload)
 	}
 	rc.ObserveResponseSource("")
 	rc.ObserveResponseSource("native_final")
 	payload = map[string]any{}
-	attachResponseSource(payload, preview)
+	preview.attachMetadata(payload, false)
 	if _, ok := payload["response_source"]; ok {
 		t.Fatal("mixed text was promoted to native final")
 	}
 	fresh := newBridgeReplyCtx(nil, "session", "cmsg-next")
 	payload = map[string]any{}
-	attachResponseSource(payload, fresh)
+	fresh.attachMetadata(payload, false)
 	if len(payload) != 0 {
 		t.Fatal("provenance leaked to another turn")
 	}
@@ -1963,7 +1963,7 @@ func TestBridgeProvisionalSnapshotsRequireCapabilityAndFinalIdsSurvivePreview(t 
 		rc.ObserveFinalResponseItem("answer")
 		rc.ObserveFinalResponseItem("answer")
 		payload := map[string]any{}
-		attachResponseSource(payload, preview)
+		preview.attachMetadata(payload, false)
 		ids := payload["finalized_item_ids"].([]string)
 		if len(ids) != 1 || ids[0] != "answer" {
 			t.Fatalf("wrong final IDs: %#v", payload)
