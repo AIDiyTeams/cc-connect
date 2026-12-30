@@ -22,30 +22,34 @@ import (
 // The scope pins one workspace AND product. Only signed first-visit research
 // and discovery turns can use this route. Supplemental tools stay unchanged.
 const (
-	trialDir    = "/run/tomako-first-abc-20261230"
-	trialSerper = "serper"
-	trialFast   = "perplexity-fast"
-	trialPrice  = 0.001
-	trialLimit  = 375
+	trialFastDir = "/run/tomako-fast-d-20261230"
+	trialDir     = "/run/tomako-first-abc-20261230"
+	trialSerper  = "serper"
+	trialFast    = "perplexity-fast"
+	trialPrice   = 0.001
+	trialLimit   = 375
 )
 
 type firstVisitTrial struct {
 	scope   string
+	primary string
 	combine bool
 	runtime core.SessionRuntime
 }
 
-func trialGroup(namespace, scope string, now time.Time) (bool, bool) {
+func trialGroup(namespace, scope string, now time.Time) (string, bool) {
 	if namespace != "test" || !now.Before(time.Date(2026, 12, 31, 2, 0, 0, 0, time.UTC)) {
-		return false, false
+		return "", false
 	}
 	switch scope {
+	case "187448c4d49a543c7a6764bdf67cb8c58e63da74cadfaf9de667c4058b6cb9b6", "2174cbe09c9a6372646b587b84cb1e733317a66807e0fa1bda72f4a692780cbb":
+		return trialFast, false
 	case "014a0d809ad6e1f2fcbacbe4179b3a80b4f1caf90caf068650029ba3c31e68dc", "42b1fe5604c430a15a945692b1d1b92a9a95b51a593da67dbf97aaebaef8eac9":
-		return true, false
+		return trialSerper, false
 	case "d5d81b90b5f07cbf39a493f52910cc9aaacc74c6dc819abfa58c1e0a7bcceeff", "f536a19b8446d09b60c47cb1a718482b5be200c25a965d4fbbdcfe8a5d69f464":
-		return true, true
+		return trialSerper, true
 	}
-	return false, false
+	return "", false
 }
 
 func (s *appServerSession) firstVisitTrial(supplement bool) *firstVisitTrial {
@@ -59,11 +63,22 @@ func (s *appServerSession) firstVisitTrial(supplement bool) *firstVisitTrial {
 		return nil
 	}
 	scope := fmt.Sprintf("%x", sha256.Sum256([]byte(r.WorkspaceID+"|"+r.BrandID)))
-	enabled, both := trialGroup("test", scope, time.Now())
-	if !enabled {
+	primary, both := trialGroup("test", scope, time.Now())
+	if primary == "" {
 		return nil
 	}
-	return &firstVisitTrial{scope, both, r}
+	return &firstVisitTrial{scope: scope, primary: primary, combine: both, runtime: r}
+}
+
+func (t *firstVisitTrial) directory() string {
+	if t.primary == trialFast {
+		return trialFastDir
+	}
+	return trialDir
+}
+
+func (t *firstVisitTrial) allows(provider string, index int) bool {
+	return (index == 0 && t.primary == provider) || (index == 1 && t.primary == trialSerper && t.combine && provider == trialFast)
 }
 
 // The directory must be provisioned explicitly for this run. Exclusive
@@ -159,8 +174,8 @@ func (t *firstVisitTrial) serper(parent context.Context, q string, limit int) (*
 	return res, nil
 }
 
-func fastTrialSearch(parent context.Context, query string, limit int) (*webSearchResponse, error) {
-	key, err := os.ReadFile(filepath.Join(trialDir, "fast"))
+func (t *firstVisitTrial) fastTrialSearch(parent context.Context, query string, limit int) (*webSearchResponse, error) {
+	key, err := os.ReadFile(filepath.Join(t.directory(), "fast"))
 	if err != nil || !bytes.HasPrefix(key, []byte("pplx-")) {
 		return nil, attemptError(trialFast, webSearchNotConfigured, 0, "temporary Fast access unavailable")
 	}
@@ -229,13 +244,13 @@ func (s *appServerSession) runFirstVisitTrial(t *firstVisitTrial, entry string, 
 	id := newWebSearchID()
 	attempt := func(provider string, index int) (*webSearchResponse, error) {
 		active := s.firstVisitTrial(false)
-		if active == nil || active.scope != t.scope || active.runtime.TaskID != t.runtime.TaskID || (provider == trialFast && !active.combine) {
+		if active == nil || active.scope != t.scope || active.runtime.TaskID != t.runtime.TaskID || !active.allows(provider, index) {
 			return nil, errors.New("trial authority changed")
 		}
 		if err := s.takeResearchSearch(); err != nil {
 			return nil, err
 		}
-		if err := reserveTrialAttempt(filepath.Join(trialDir, "attempts"), t.scope, provider, trialLimit); err != nil {
+		if err := reserveTrialAttempt(filepath.Join(t.directory(), "attempts"), t.scope, provider, trialLimit); err != nil {
 			return nil, err
 		}
 		rec := webSearchAttemptRecord{searchID: id, entry: entry, scenario: scenario, index: index, provider: provider, query: query, occurred: time.Now()}
@@ -245,7 +260,7 @@ func (s *appServerSession) runFirstVisitTrial(t *firstVisitTrial, entry string, 
 			res, err = t.serper(s.ctx, query, limit)
 			rec.provider = webSearchProviderAIsa
 		} else {
-			res, err = fastTrialSearch(s.ctx, query, limit)
+			res, err = t.fastTrialSearch(s.ctx, query, limit)
 		}
 		rec.latency = time.Since(rec.occurred)
 		var digests []string
@@ -271,11 +286,11 @@ func (s *appServerSession) runFirstVisitTrial(t *firstVisitTrial, entry string, 
 		slog.Info("first-visit trial receipt", "task", t.runtime.TaskID, "search", id, "engine", provider, "status", string(rec.status), "ms", rec.latency.Milliseconds(), "urls", strings.Join(digests, ","))
 		return res, err
 	}
-	res, err := attempt(trialSerper, 0)
+	res, err := attempt(t.primary, 0)
 	if err != nil {
 		return webSearchLookup{}, err
 	}
-	label := trialSerper
+	label := t.primary
 	if t.combine && len(res.Items) < min(2, limit) {
 		extra, err := attempt(trialFast, 1)
 		if err != nil && len(res.Items) == 0 {
