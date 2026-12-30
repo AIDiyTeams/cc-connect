@@ -126,3 +126,57 @@ func TestFastOnlyFirstVisitTrial(t *testing.T) {
 		}
 	}
 }
+
+func TestOfficialSerperOnlyFirstVisitTrial(t *testing.T) {
+	end := time.Date(2026, 12, 31, 2, 0, 0, 0, time.UTC)
+	for _, id := range []string{"e9570ad5b90ca1853e40542e196e43c3b158503b7b8e3dc8bf94c8fec7aef1ac", "decf015275f4c4f11b9e45dde6c9b463cb369dc83ca6df37817876f6ea9a8f94"} {
+		provider, both := trialGroup("test", id, end.Add(-time.Minute))
+		trial := firstVisitTrial{primary: provider, combine: both}
+		prod, _ := trialGroup("prod", id, end.Add(-time.Minute))
+		expired, _ := trialGroup("test", id, end)
+		if provider != trialOfficial || both || trial.directory() != trialOfficialDir || !trial.allows(trialOfficial, 0) || trial.allows(trialFast, 1) || trial.allows(trialSerper, 0) || expired != "" || prod != "" {
+			t.Fatal("unscoped Serper access")
+		}
+	}
+	old := http.DefaultClient
+	defer func() { http.DefaultClient = old }()
+	n := 0
+	http.DefaultClient = &http.Client{Transport: trialTransport(func(r *http.Request) (*http.Response, error) {
+		n++
+		if r.URL.String() != "https://google.serper.dev/search" || r.Method != "POST" || r.Header.Get("X-API-Key") != "test" {
+			t.Fatal("credential destination or method changed")
+		}
+		var x map[string]any
+		if json.NewDecoder(r.Body).Decode(&x) != nil || x["q"] != "check" || x["num"] != float64(10) || x["gl"] != "us" || x["hl"] != "en" || x["autocorrect"] != false || len(x) != 5 {
+			t.Fatal("expected same request as AIsa")
+		}
+		response := &http.Response{StatusCode: 200, Header: make(http.Header)}
+		data := `{"organic":[{"link":"https://sample.org/","title":"A"},{"link":"https://sample.org/#dup","snippet":"A"},{"link":"https://other.org","title":"B"}],"credits":1}`
+		switch n {
+		case 2:
+			data = `{"organic":[],"credits":1}`
+		case 3:
+			response.StatusCode = 429
+		case 4:
+			response.StatusCode = 307
+			response.Header.Set("Location", "https://example.org/redirect")
+		case 5:
+			data = `{"credits":1}`
+		}
+		response.Body = io.NopCloser(strings.NewReader(data))
+		return response, nil
+	})}
+	res, err := officialSerperRequest(context.Background(), "check", 2, "test")
+	if err != nil || len(res.Items) != 2 || res.Items[1].Title != "B" {
+		t.Fatal("wrong search results")
+	}
+	res, err = officialSerperRequest(context.Background(), "check", 2, "test")
+	if err != nil || len(res.Items) != 0 {
+		t.Fatal("empty success must remain empty")
+	}
+	for i := 3; i <= 5; i++ {
+		if _, err := officialSerperRequest(context.Background(), "check", 2, "test"); err == nil || n != i {
+			t.Fatal("unexpected retry, redirect or malformed response accepted")
+		}
+	}
+}

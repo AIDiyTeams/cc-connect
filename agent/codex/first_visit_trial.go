@@ -22,12 +22,14 @@ import (
 // The scope pins one workspace AND product. Only signed first-visit research
 // and discovery turns can use this route. Supplemental tools stay unchanged.
 const (
-	trialFastDir = "/run/tomako-fast-d-20261230"
-	trialDir     = "/run/tomako-first-abc-20261230"
-	trialSerper  = "serper"
-	trialFast    = "perplexity-fast"
-	trialPrice   = 0.001
-	trialLimit   = 375
+	trialOfficial    = "serper-direct"
+	trialOfficialDir = "/run/tomako-serper-e-20261230"
+	trialFastDir     = "/run/tomako-fast-d-20261230"
+	trialDir         = "/run/tomako-first-abc-20261230"
+	trialSerper      = "serper"
+	trialFast        = "perplexity-fast"
+	trialPrice       = 0.001
+	trialLimit       = 375
 )
 
 type firstVisitTrial struct {
@@ -42,6 +44,8 @@ func trialGroup(namespace, scope string, now time.Time) (string, bool) {
 		return "", false
 	}
 	switch scope {
+	case "e9570ad5b90ca1853e40542e196e43c3b158503b7b8e3dc8bf94c8fec7aef1ac", "decf015275f4c4f11b9e45dde6c9b463cb369dc83ca6df37817876f6ea9a8f94":
+		return trialOfficial, false
 	case "187448c4d49a543c7a6764bdf67cb8c58e63da74cadfaf9de667c4058b6cb9b6", "2174cbe09c9a6372646b587b84cb1e733317a66807e0fa1bda72f4a692780cbb":
 		return trialFast, false
 	case "014a0d809ad6e1f2fcbacbe4179b3a80b4f1caf90caf068650029ba3c31e68dc", "42b1fe5604c430a15a945692b1d1b92a9a95b51a593da67dbf97aaebaef8eac9":
@@ -71,6 +75,9 @@ func (s *appServerSession) firstVisitTrial(supplement bool) *firstVisitTrial {
 }
 
 func (t *firstVisitTrial) directory() string {
+	if t.primary == trialOfficial {
+		return trialOfficialDir
+	}
 	if t.primary == trialFast {
 		return trialFastDir
 	}
@@ -131,7 +138,7 @@ func (t *firstVisitTrial) serper(parent context.Context, q string, limit int) (*
 		return nil
 	}
 	const op = "serper.web-search"
-	args := map[string]any{"body": map[string]any{"q": q, "num": 10, "gl": "us", "hl": "en", "autocorrect": false}}
+	args := map[string]any{"body": trialSerperBody(q)}
 	var quote struct {
 		ContractRevision string
 		Price            struct {
@@ -166,12 +173,58 @@ func (t *firstVisitTrial) serper(parent context.Context, q string, limit int) (*
 	if page.Status != "SUCCEEDED" || page.Data == nil {
 		return nil, errors.New("serper did not return an organic list")
 	}
+	return trialSerperResults(*page.Data, limit), nil
+}
+
+func trialSerperBody(query string) map[string]any {
+	return map[string]any{"q": query, "num": 10, "gl": "us", "hl": "en", "autocorrect": false}
+}
+
+func trialSerperResults(items []struct{ Link, Title, Snippet string }, limit int) *webSearchResponse {
 	res := &webSearchResponse{}
-	for _, item := range *page.Data {
+	for _, item := range items {
 		res.Items = append(res.Items, webSearchItem{item.Link, item.Title, item.Snippet})
 	}
 	res.Items = mergeTrialItems(nil, res.Items, limit)
-	return res, nil
+	return res
+}
+
+func (t *firstVisitTrial) officialSerperTrial(parent context.Context, query string, limit int) (*webSearchResponse, error) {
+	key, err := os.ReadFile(filepath.Join(t.directory(), "serper"))
+	if err != nil || len(bytes.TrimSpace(key)) < 24 {
+		return nil, attemptError(trialOfficial, webSearchNotConfigured, 0, "trial access unavailable")
+	}
+	return officialSerperRequest(parent, query, limit, strings.TrimSpace(string(key)))
+}
+
+func officialSerperRequest(parent context.Context, query string, limit int, key string) (*webSearchResponse, error) {
+	body, err := json.Marshal(trialSerperBody(query))
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(parent, webSearchAttemptTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://google.serper.dev/search", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-API-KEY", key)
+	req.Header.Set("Content-Type", "application/json")
+	raw, status, err := sendWebSearchRequest(ctx, parent, req, trialOfficial)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, httpAttemptError(trialOfficial, status, "official search failed")
+	}
+	var result struct {
+		Organic *[]struct{ Link, Title, Snippet string }
+		Credits int
+	}
+	if json.Unmarshal(raw, &result) != nil || result.Organic == nil || result.Credits != 1 {
+		return nil, attemptError(trialOfficial, webSearchUnreadable, status, "unexpected Serper search receipt")
+	}
+	return trialSerperResults(*result.Organic, limit), nil
 }
 
 func (t *firstVisitTrial) fastTrialSearch(parent context.Context, query string, limit int) (*webSearchResponse, error) {
@@ -259,6 +312,8 @@ func (s *appServerSession) runFirstVisitTrial(t *firstVisitTrial, entry string, 
 		if provider == trialSerper {
 			res, err = t.serper(s.ctx, query, limit)
 			rec.provider = webSearchProviderAIsa
+		} else if provider == trialOfficial {
+			res, err = t.officialSerperTrial(s.ctx, query, limit)
 		} else {
 			res, err = t.fastTrialSearch(s.ctx, query, limit)
 		}
@@ -274,7 +329,11 @@ func (s *appServerSession) runFirstVisitTrial(t *firstVisitTrial, entry string, 
 			if rec.results == 0 {
 				rec.status = webSearchStatusEmpty
 			}
-			if provider == trialFast {
+			if provider == trialOfficial {
+				// This trial spends one free query per accepted request. No cash charge.
+				cost := 0.0
+				rec.costUSD = &cost
+			} else if provider == trialFast {
 				cost := trialPrice
 				rec.costUSD = &cost
 			}
