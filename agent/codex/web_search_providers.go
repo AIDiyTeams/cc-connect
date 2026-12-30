@@ -147,7 +147,14 @@ func (s *appServerSession) webSearchAttempt(config webSearchConfig, provider, qu
 // sendWebSearchRequest returns the response body and status, or a classified
 // attempt error that lets the caller try the next provider.
 func sendWebSearchRequest(ctx, parent context.Context, request *http.Request, provider string) ([]byte, int, error) {
-	response, err := http.DefaultClient.Do(request)
+	client := http.DefaultClient
+	if provider == trialOfficial {
+		// A custom API-key header must never follow a redirect.
+		scoped := *client
+		scoped.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &scoped
+	}
+	response, err := client.Do(request)
 	if err != nil {
 		if ctx.Err() != nil && parent.Err() == nil {
 			return nil, 0, attemptError(provider, webSearchUnavailable, 0, "%s timed out", provider)
