@@ -220,6 +220,7 @@ type appServerSession struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
+	researchCalls         researchCalls
 	stateMu               sync.Mutex
 	pendingMsgs           []string
 	currentTurn           string

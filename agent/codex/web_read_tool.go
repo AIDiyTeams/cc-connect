@@ -194,7 +194,7 @@ func (s *appServerSession) readWebPage(arguments map[string]any) (string, error)
 	if truncated {
 		output += "\n[Output cut at the tool limit; continue with start to read further.]"
 	}
-	return output, nil
+	return output + s.researchRemaining(), nil
 }
 
 // runWebReader runs one reader process in the session scratch with a

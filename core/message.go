@@ -208,6 +208,8 @@ type Message struct {
 // It is never inferred from prompt text and must only be populated by a trusted
 // platform adapter such as the authenticated Tomako Bridge connection.
 type SessionRuntime struct {
+	// ResearchLimits is supplied only by Portal for a metered automatic task.
+	ResearchLimits *ResearchLimits `json:"research_limits,omitempty"`
 	// IsolationKey is a Portal-computed SHA-256 scope for one external conversation.
 	// It is trusted runtime metadata, never derived from message text.
 	IsolationKey string `json:"isolation_key,omitempty"`
@@ -307,6 +309,12 @@ type SessionRuntime struct {
 	SubscriptionHarness         string `json:"subscription_harness,omitempty"`
 	SubscriptionModel           string `json:"subscription_model,omitempty"`
 	SubscriptionReasoningEffort string `json:"subscription_reasoning_effort,omitempty"`
+}
+
+// ResearchLimits bounds physical provider attempts and page reads, including retries.
+type ResearchLimits struct {
+	Searches int `json:"searches"`
+	Reads    int `json:"reads"`
 }
 
 const ToolProfilePublicResearch = "public_research"

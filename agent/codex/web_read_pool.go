@@ -173,7 +173,7 @@ func webReaderOutputRead(output string) bool {
 // readPage reads one address through the phases above. extra holds the view
 // and format flags; render asks for a browser render even when the fetch
 // looks complete.
-func (s *appServerSession) readPage(script, address string, extra []string, render bool, limit int) (string, bool, error) {
+func (s *appServerSession) fetchPage(script, address string, extra []string, render bool, limit int) (string, bool, error) {
 	ctx := s.ctx
 	defer joinWebRead(ctx, webReadInflightKey(address))()
 
