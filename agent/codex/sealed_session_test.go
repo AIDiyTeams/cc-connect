@@ -130,7 +130,10 @@ func TestSealedSessionEndsItsProcessBeforeItIsReleased(t *testing.T) {
 
 func TestSealedSessionResumesOnlyARecordedThread(t *testing.T) {
 	agent, workspace, _ := sealedFakeAgent(t, "thread-1")
-	_, err := agent.StartSessionWithRuntime(context.Background(), "thread-1", sealedTestRuntime())
+	failed, err := agent.StartSessionWithRuntime(context.Background(), "thread-1", sealedTestRuntime())
+	if failed != nil {
+		t.Fatalf("failed start returned a closable session of type %T", failed)
+	}
 	if !errors.Is(err, core.ErrSessionMaterialUnavailable) {
 		t.Fatalf("resumed a thread that is not in the workspace: %v", err)
 	}

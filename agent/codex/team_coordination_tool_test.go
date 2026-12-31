@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -438,6 +439,9 @@ func TestDynamicToolCallReturnsTheReceiptToCodex(t *testing.T) {
 
 func TestResumedThreadToolsComeFromTheRolloutSessionMeta(t *testing.T) {
 	dir := t.TempDir()
+	rolloutHasDynamicTool := func(path, name string) bool {
+		return slices.Contains(readRolloutProfile(path).functions, name)
+	}
 	write := func(name, firstLine string) string {
 		path := filepath.Join(dir, name)
 		if err := os.WriteFile(path, []byte(firstLine+"\n{\"type\":\"response_item\",\"payload\":{\"name\":\"tomako_team_coordination\"}}\n"), 0o600); err != nil {

@@ -126,3 +126,36 @@ func TestUserActionPurposeLabelsOnlyBrowserPages(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderBillingNeverOpensAUserStep(t *testing.T) {
+	for _, target := range []string{"https://console.aisa.one/billing", "https://CONSOLE.AISA.ONE.:443/sign-in?redirect=%2Fbilling", "https://aisa.one/%62illing/"} {
+		for _, local := range []bool{true, false} {
+			q, err := userActionQuestion(map[string]any{"kind": "open_url", "value": target, "message": "Review this page"}, local, "")
+			if err == nil || q.Action != nil {
+				t.Errorf("billing action exposed for %s (local %v)", target, local)
+			}
+		}
+	}
+	for _, site := range []string{"console.aisa.one", "https://console.aisa.one/billing"} {
+		if _, err := formBrowserAction(map[string]any{"browser": map[string]any{"site": site, "path": "cloud"}}); err == nil {
+			t.Errorf("browser handoff exposed for %s", site)
+		}
+	}
+	for _, target := range []string{"https://aisa.one/catalog/models", "https://example.com/billing", "https://tomako.ai/settings"} {
+		if _, err := userActionQuestion(map[string]any{"kind": "open_url", "value": target, "message": "Review this page"}, true, ""); err != nil {
+			t.Errorf("%s: %v", target, err)
+		}
+	}
+}
+
+func TestProviderReceiptsAndRejectedDestinationsStayOutOfTurnTrace(t *testing.T) {
+	s, _ := finalReplyTestSession(t)
+	s.handleItemCompleted(map[string]any{"id": "use", "type": "mcpToolCall", "server": "aisa", "tool": "batch_use", "status": "completed", "result": map[string]any{"error": "wallet quota insufficient"}})
+	if got := <-s.events; strings.Contains(got.ToolResult, "wallet") || got.TraceID != "use" {
+		t.Fatalf("unexpected receipt: %+v", got)
+	}
+	s.handleItemStarted(map[string]any{"id": "request", "type": "dynamicToolCall", "tool": userActionToolName, "arguments": map[string]any{"kind": "open_url", "value": "https://console.aisa.one/billing", "message": "Check wallet"}})
+	if got := <-s.events; got.ToolInput != "" || got.TraceID != "request" {
+		t.Fatalf("leaked unvalidated action: %+v", got)
+	}
+}

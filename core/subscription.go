@@ -53,6 +53,9 @@ var ErrSubscriptionLimitReached = errors.New("the plan's usage limit is reached"
 
 // turnFailureCode is the code the engine reports for a failed turn.
 func turnFailureCode(err error) string {
+	if errors.Is(err, ErrContactPlanUnavailable) {
+		return "CONTACT_PLAN_UNAVAILABLE"
+	}
 	if errors.Is(err, ErrSubscriptionLimitReached) {
 		return TurnFailureSubscriptionLimit
 	}

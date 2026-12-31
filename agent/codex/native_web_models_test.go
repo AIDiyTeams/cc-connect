@@ -17,7 +17,7 @@ func TestDeepSeekNativeWebCatalog_PreservesOfficialCapabilities(t *testing.T) {
 			t.Fatalf("missing DeepSeek catalog for %s", scene)
 		}
 	}
-	file, err := writeNativeWebModelCatalog(filepath.Join(t.TempDir(), "env"))
+	file, err := writeModelCatalog(filepath.Join(t.TempDir(), "env"), core.SessionRuntime{Scene: "growth_opportunity_user_voice_plan", GatewayModel: "tomako/deepseek-v4-flash-vision-exp", WebSearch: "live"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestNativeWebResponsesLite_StartupCatalogScopeAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { removeTaskRuntimeEnv(file) })
-	catalog, err := writeNativeWebModelCatalog(file)
+	catalog, err := writeModelCatalog(file, core.SessionRuntime{Scene: "brand_competitor_discovery", GatewayModel: gpt61SolGatewaySlug, WebSearch: "live"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,5 +295,24 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 	}
 	if s.modelCatalogKind != modelCatalogFor(r) {
 		t.Fatalf("process must remember its catalog, got %q", s.modelCatalogKind)
+	}
+}
+
+func BenchmarkModelCatalog(b *testing.B) {
+	kind := baseModelCatalogFor(core.SessionRuntime{GatewayModel: "tomako/deepseek-v4-flash"})
+	if _, err := cachedModelCatalog(kind, true); err != nil {
+		b.Fatal(err)
+	}
+	for name, load := range map[string]func(string, bool) ([]byte, error){
+		"encode": buildModelCatalog, "cached": cachedModelCatalog,
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := load(kind, true); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

@@ -4,9 +4,11 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -55,55 +57,6 @@ func needsNativeWebModelCatalog(runtime core.SessionRuntime) bool {
 // platform's medium effort.
 const gpt61SolGatewaySlug = "tomako/gpt-6.1-sol"
 
-func gpt61SolNativeWebDescriptor() (json.RawMessage, error) {
-	var source struct {
-		Models []map[string]any `json:"models"`
-	}
-	if err := json.Unmarshal(nativeWebModels, &source); err != nil || len(source.Models) != 1 {
-		return nil, fmt.Errorf("codex GPT-6.1 Sol web catalog: unexpected base descriptor")
-	}
-	model := source.Models[0]
-	model["slug"] = gpt61SolGatewaySlug
-	model["display_name"] = "GPT-6.1 Sol"
-	model["default_reasoning_level"] = "medium"
-	model["use_responses_lite"] = false
-	data, err := json.Marshal(model)
-	if err != nil {
-		return nil, fmt.Errorf("codex GPT-6.1 Sol web catalog encode: %w", err)
-	}
-	return data, nil
-}
-
-func writeNativeWebModelCatalog(envFile string) (string, error) {
-	if envFile == "" {
-		return "", fmt.Errorf("codex native web catalog requires a private session directory")
-	}
-	path := filepath.Join(filepath.Dir(envFile), "native-web-models.json")
-	var catalog, deepseek struct {
-		Models []json.RawMessage `json:"models"`
-	}
-	if err := json.Unmarshal(nativeWebModels, &catalog); err != nil {
-		return "", fmt.Errorf("codex native web catalog decode: %w", err)
-	}
-	if err := json.Unmarshal(deepseekWebModels, &deepseek); err != nil {
-		return "", fmt.Errorf("codex DeepSeek web catalog decode: %w", err)
-	}
-	catalog.Models = append(catalog.Models, deepseek.Models...)
-	gpt61, err := gpt61SolNativeWebDescriptor()
-	if err != nil {
-		return "", err
-	}
-	catalog.Models = append(catalog.Models, gpt61)
-	data, err := json.Marshal(catalog)
-	if err != nil {
-		return "", fmt.Errorf("codex native web catalog encode: %w", err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return "", fmt.Errorf("codex native web model catalog: %w", err)
-	}
-	return path, nil
-}
-
 // Codex has no built-in metadata for the DeepSeek gateway slugs, so without a catalog every
 // DeepSeek conversation runs on generic fallbacks: tool output cut at 10 KB and Responses
 // Lite, which sends the base prompt as a developer message, sends the tool list as an input
@@ -131,8 +84,8 @@ func isDeepSeekGatewayModel(model string) bool {
 // is a process start argument, so a live process serves a runtime only when they agree.
 func modelCatalogFor(runtime core.SessionRuntime) string {
 	kind := baseModelCatalogFor(runtime)
-	if kind != "" && runtime.ToolProfile == core.ToolProfilePublicResearch {
-		return "public-research:" + kind
+	if kind != "" && runtime.ToolProfile != "" {
+		return runtime.ToolProfile + ":" + kind
 	}
 	return kind
 }
@@ -147,82 +100,154 @@ func baseModelCatalogFor(runtime core.SessionRuntime) string {
 	return ""
 }
 
+// Cache only the immutable descriptor bytes for each model/tool shape.
+// The source is embedded in this binary. A bounded cache prevents arbitrary
+// gateway aliases from increasing resident memory without limit. No runtime,
+// user-specific config, file path, or credential is retained.
+type modelCatalogKey struct {
+	kind       string
+	restricted bool
+}
+
+var modelCatalogs = struct {
+	sync.RWMutex
+	data map[modelCatalogKey][]byte
+}{data: make(map[modelCatalogKey][]byte)}
+
 func writeModelCatalog(envFile string, runtime core.SessionRuntime) (string, error) {
-	var path string
-	var err error
-	switch kind := baseModelCatalogFor(runtime); {
-	case kind == nativeWebModelCatalogTag:
-		path, err = writeNativeWebModelCatalog(envFile)
-	case strings.HasPrefix(kind, deepSeekConversationCatalogTag):
-		path, err = writeDeepSeekConversationCatalog(envFile, strings.TrimPrefix(kind, deepSeekConversationCatalogTag))
-	default:
+	kind := baseModelCatalogFor(runtime)
+	if kind == "" {
 		return "", nil
 	}
-	if err != nil || runtime.ToolProfile != core.ToolProfilePublicResearch {
-		return path, err
+	if envFile == "" {
+		return "", fmt.Errorf("codex: model catalog requires a private session directory")
 	}
-	// Keep the selected model's metadata, but remove local mutation tools for
-	// this process only. Codex 0.153 ignores the retired apply_patch feature flag.
-	data, err := os.ReadFile(path)
+	data, err := cachedModelCatalog(kind, runtime.ToolProfile != "")
 	if err != nil {
 		return "", err
 	}
+	name := "deepseek-models.json"
+	if kind == nativeWebModelCatalogTag {
+		name = "native-web-models.json"
+	}
+	path := filepath.Join(filepath.Dir(envFile), name)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return "", fmt.Errorf("codex: write model catalog: %w", err)
+	}
+	return path, nil
+}
+
+func cachedModelCatalog(kind string, restricted bool) ([]byte, error) {
+	const maxCatalogs = 16
+	key := modelCatalogKey{kind, restricted}
+	modelCatalogs.RLock()
+	data := modelCatalogs.data[key]
+	modelCatalogs.RUnlock()
+	if data != nil {
+		return data, nil
+	}
+	// A new alias must never stall every other session on JSON encoding.
+	data, err := buildModelCatalog(kind, restricted)
+	if err == nil {
+		modelCatalogs.Lock()
+		if len(modelCatalogs.data) < maxCatalogs {
+			modelCatalogs.data[key] = data
+		}
+		modelCatalogs.Unlock()
+	}
+	return data, err
+}
+
+func modelDescriptor(data []byte) (map[string]any, error) {
 	var catalog struct {
 		Models []map[string]any `json:"models"`
 	}
-	if err = json.Unmarshal(data, &catalog); err != nil {
-		return "", err
+	if err := json.Unmarshal(data, &catalog); err != nil {
+		return nil, fmt.Errorf("codex: decode model descriptor: %w", err)
 	}
-	for _, model := range catalog.Models {
-		model["apply_patch_tool_type"] = nil
-		model["shell_type"] = "disabled"
+	if len(catalog.Models) != 1 || catalog.Models[0] == nil {
+		return nil, fmt.Errorf("codex: expected one model descriptor")
 	}
-	data, err = json.Marshal(catalog)
-	if err != nil {
-		return "", err
-	}
-	if err = os.WriteFile(path, data, 0o600); err != nil {
-		return "", err
-	}
-	return path, nil
+	return catalog.Models[0], nil
 }
 
-func writeDeepSeekConversationCatalog(envFile, slug string) (string, error) {
-	if envFile == "" {
-		return "", fmt.Errorf("codex DeepSeek catalog requires a private session directory")
-	}
-	var source struct {
-		Models []map[string]any `json:"models"`
-	}
-	if err := json.Unmarshal(deepseekWebModels, &source); err != nil {
-		return "", fmt.Errorf("codex DeepSeek catalog decode: %w", err)
-	}
-	if len(source.Models) != 1 {
-		return "", fmt.Errorf("codex DeepSeek catalog: expected one descriptor, got %d", len(source.Models))
-	}
-	model := source.Models[0]
-	model["slug"] = slug
-	model["use_responses_lite"] = false
-	model["truncation_policy"] = map[string]any{"mode": "tokens", "limit": deepSeekToolOutputTokens}
-	model["auto_compact_token_limit"] = deepSeekAutoCompactTokenLimit
-	model["multi_agent_version"] = "v1"
-	model["support_verbosity"] = false
-	model["default_verbosity"] = nil
-	model["supports_image_detail_original"] = false
-	delete(model, "model_messages")
-	model["base_instructions"] = codexDefaultBaseInstructions
-	data, err := json.Marshal(map[string]any{"models": []any{model}})
+func buildModelCatalog(kind string, restricted bool) ([]byte, error) {
+	deepseek, err := modelDescriptor(deepseekWebModels)
 	if err != nil {
-		return "", fmt.Errorf("codex DeepSeek catalog encode: %w", err)
+		return nil, err
 	}
-	path := filepath.Join(filepath.Dir(envFile), "deepseek-models.json")
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return "", fmt.Errorf("codex DeepSeek model catalog: %w", err)
+	models := []map[string]any{deepseek}
+	if kind == nativeWebModelCatalogTag {
+		sol, err := modelDescriptor(nativeWebModels)
+		if err != nil {
+			return nil, err
+		}
+		updated := maps.Clone(sol)
+		updated["slug"] = gpt61SolGatewaySlug
+		updated["display_name"] = "GPT-6.1 Sol"
+		updated["default_reasoning_level"] = "medium"
+		updated["use_responses_lite"] = false
+		models = []map[string]any{sol, deepseek, updated}
+	} else {
+		deepseek["slug"] = strings.TrimPrefix(kind, deepSeekConversationCatalogTag)
+		deepseek["use_responses_lite"] = false
+		deepseek["truncation_policy"] = map[string]any{"mode": "tokens", "limit": deepSeekToolOutputTokens}
+		deepseek["auto_compact_token_limit"] = deepSeekAutoCompactTokenLimit
+		deepseek["multi_agent_version"] = "v1"
+		deepseek["support_verbosity"] = false
+		deepseek["default_verbosity"] = nil
+		deepseek["supports_image_detail_original"] = false
+		delete(deepseek, "model_messages")
+		deepseek["base_instructions"] = codexDefaultBaseInstructions
 	}
-	return path, nil
+	// Codex ignores the retired apply_patch flag. Remove mutation tools
+	// from the descriptor before any bytes are written to the private file.
+	if restricted {
+		for _, model := range models {
+			model["apply_patch_tool_type"] = nil
+			model["shell_type"] = "disabled"
+		}
+	}
+	return json.Marshal(map[string]any{"models": models})
 }
 
 func (s *appServerSession) SupportsSessionRuntime(runtime core.SessionRuntime) bool {
+	if s.isolationKey != runtime.IsolationKey || s.sealed != runtime.Sealed || !sameSkillAllowlist(s.skillAllowlist, runtime.SkillAllowlist) ||
+		s.subscription != runtime.UsesSubscription() {
+		return false
+	}
+	if s.subscription {
+		s.runtimeMu.RLock()
+		samePlan := s.runtime.UserID == runtime.UserID && s.runtime.SubscriptionHarness == runtime.SubscriptionHarness &&
+			s.runtime.ExecutionModel() == runtime.ExecutionModel()
+		s.runtimeMu.RUnlock()
+		if !samePlan {
+			return false
+		}
+		if runtime.SubscriptionHarness == core.SubscriptionHarnessCodex {
+			// Official Codex starts without a gateway catalog or helper-model budget.
+			// Recheck the sign-in before reuse. A different home needs normal thread resolution.
+			plan, err := s.localMachine.subscriptionFor(runtime, s.permissionsProfile)
+			return err == nil && plan.home == s.codexHome
+		}
+	}
+	if s.lease != nil {
+		s.runtimeMu.RLock()
+		r := s.runtime
+		s.runtimeMu.RUnlock()
+		if r.ToolProfile != runtime.ToolProfile || r.RouteGrant != runtime.RouteGrant || r.LogicalModel != runtime.LogicalModel ||
+			r.TaskID != runtime.TaskID || r.ChatSessionID != runtime.ChatSessionID || r.UserID != runtime.UserID ||
+			r.WorkspaceID != runtime.WorkspaceID || r.BrandID != runtime.BrandID || r.ModelFunding != runtime.ModelFunding ||
+			r.RoutePolicyID != runtime.RoutePolicyID || r.RoutePolicyVersion != runtime.RoutePolicyVersion ||
+			r.WorkingDir != runtime.WorkingDir || r.ExecutionProfile != runtime.ExecutionProfile ||
+			r.SchedulingClass != runtime.SchedulingClass || r.WebSearch != runtime.WebSearch || r.Scene != runtime.Scene ||
+			!sameResearchLimits(r.ResearchLimits, runtime.ResearchLimits) ||
+			r.FirstVisitSearch != runtime.FirstVisitSearch || r.ResearchSearchSupplement != runtime.ResearchSearchSupplement ||
+			r.ResearchExternalData != runtime.ResearchExternalData || r.GatewayModel != runtime.GatewayModel ||
+			!s.ReleaseAfterReply(runtime) {
+			return false
+		}
+	}
 	kind := modelCatalogFor(runtime)
 	model := strings.TrimSpace(runtime.GatewayModel)
 	if model == "" {
@@ -230,8 +255,11 @@ func (s *appServerSession) SupportsSessionRuntime(runtime core.SessionRuntime) b
 		model = s.model
 		s.runtimeMu.RUnlock()
 	}
-	return s.isolationKey == runtime.IsolationKey && s.sealed == runtime.Sealed && sameSkillAllowlist(s.skillAllowlist, runtime.SkillAllowlist) &&
-		s.modelCatalogKind == kind && s.startupToolOutputTokens == toolOutputTokensFor(model, kind)
+	return s.modelCatalogKind == kind && s.startupToolOutputTokens == toolOutputTokensFor(model, kind)
+}
+
+func sameResearchLimits(a, b *core.ResearchLimits) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
 }
 
 // Codex has no descriptor for any gateway slug, so a model without a catalog runs on

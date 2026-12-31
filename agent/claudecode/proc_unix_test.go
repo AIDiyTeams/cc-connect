@@ -4,6 +4,8 @@ package claudecode
 
 import (
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -92,10 +94,20 @@ func TestForceKillCmd_KillsGrandchild(t *testing.T) {
 
 	// Verify the grandchild is gone by checking that signaling it with 0
 	// (no-op, just checks existence) returns ESRCH within a short window.
-	// We can't easily parse the PID without strconv import bloat in tests,
-	// so we rely on `pgrep` semantics: re-kill the group should be a no-op.
-	if err := forceKillCmd(cmd); err != nil {
-		t.Errorf("second forceKillCmd should be no-op, got %v", err)
+	pid, err := strconv.Atoi(strings.TrimSpace(grandchildPidStr))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid grandchild PID %q", grandchildPidStr)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		err = syscall.Kill(pid, 0)
+		if err == syscall.ESRCH {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("grandchild %d still visible after group kill: %v", pid, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

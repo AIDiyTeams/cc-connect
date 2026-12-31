@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -384,15 +385,15 @@ func (sp *streamPreview) discard() {
 
 // finish is called when the agent response is complete. It cancels any pending
 // timer and optionally cleans up the preview message.
-// Returns true if a preview was active and the final message was sent via preview
-// (so the caller should skip sending the full response separately).
+// Only (false, nil) permits a fresh message. A failed terminal write can
+// have reached the receiver and must never be replayed as ordinary chunks.
 //
 // `statusFooter` is an optional structured footer string (one or more lines)
 // that platforms implementing StatusFooterUpdater render with small/dim
 // styling separate from the body. When the platform does not implement that
 // interface and statusFooter is non-empty, finish falls back to appending the
 // footer inline to finalText before the regular UpdateMessage call.
-func (sp *streamPreview) finish(finalText, statusFooter string) bool {
+func (sp *streamPreview) finish(finalText, statusFooter string) (delivered bool, err error) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 
@@ -419,11 +420,8 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 				updater.SetPreviewStatus(handle, sp.pendingStatus)
 			}
 		}
-		if err := sender.FinishStream(sp.ctx, handle, finalText, statusFooter); err == nil {
-			return true
-		} else if err != ErrNotSupported {
-			slog.Warn("stream final delivery failed", "error", err)
-			return false
+		if err := sender.FinishStream(sp.ctx, handle, finalText, statusFooter); !errors.Is(err, ErrNotSupported) {
+			return err == nil, err
 		}
 	}
 	if sp.previewMsgID == nil || sp.degraded {
@@ -437,12 +435,7 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 								statusUpdater.SetPreviewStatus(sp.previewMsgID, sp.pendingStatus)
 							}
 						}
-						if completer, ok := sp.platform.(StreamCompleter); ok {
-							if err := completer.CompleteStream(sp.ctx, sp.previewMsgID, finalText); err != nil {
-								slog.Debug("stream preview finish: CompleteStream failed", "error", err)
-							}
-						}
-						return true
+						return sp.completeLocked(finalText)
 					} else {
 						slog.Debug("stream preview finish: degraded UpdateMessage failed, cleaning up", "error", err)
 					}
@@ -454,7 +447,7 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 			}
 		}
 		slog.Debug("stream preview finish: no active preview", "hasHandle", sp.previewMsgID != nil, "degraded", sp.degraded)
-		return false
+		return false, nil
 	}
 
 	keepPreview := false
@@ -466,18 +459,18 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 	if cleaner, ok := sp.platform.(PreviewCleaner); ok && !keepPreview {
 		slog.Debug("stream preview finish: deleting preview (PreviewCleaner)")
 		_ = cleaner.DeletePreviewMessage(sp.ctx, sp.previewMsgID)
-		return false
+		return false, nil
 	}
 
 	updater, ok := sp.platform.(MessageUpdater)
 	if !ok {
 		slog.Debug("stream preview finish: no MessageUpdater")
-		return false
+		return false, nil
 	}
 
 	if finalText == "" {
 		slog.Debug("stream preview finish: empty final text")
-		return false
+		return false, nil
 	}
 
 	// If the final text is identical to what was last sent via UpdateMessage
@@ -493,12 +486,7 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 	if finalText == sp.lastSentText && sp.lastSentViaUpdate && statusFooter == "" {
 		slog.Debug("stream preview finish: text unchanged and no footer, skipping",
 			"text_len", len(finalText))
-		if completer, ok := sp.platform.(StreamCompleter); ok {
-			if err := completer.CompleteStream(sp.ctx, sp.previewMsgID, finalText); err != nil {
-				slog.Debug("stream preview finish: CompleteStream failed", "error", err)
-			}
-		}
-		return true
+		return sp.completeLocked(finalText)
 	}
 
 	// Try to update the preview in-place with the full final text.
@@ -515,12 +503,7 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 		if sfu, ok := sp.platform.(StatusFooterUpdater); ok {
 			if err := sfu.UpdateMessageWithStatusFooter(sp.ctx, sp.previewMsgID, finalText, statusFooter); err == nil {
 				slog.Debug("stream preview finish: success via UpdateMessageWithStatusFooter")
-				if completer, ok := sp.platform.(StreamCompleter); ok {
-					if err := completer.CompleteStream(sp.ctx, sp.previewMsgID, finalText); err != nil {
-						slog.Debug("stream preview finish: CompleteStream failed", "error", err)
-					}
-				}
-				return true
+				return sp.completeLocked(finalText)
 			} else {
 				slog.Debug("stream preview finish: UpdateMessageWithStatusFooter failed, falling back", "error", err)
 			}
@@ -536,22 +519,24 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 		if cleaner, ok := sp.platform.(PreviewCleaner); ok {
 			_ = cleaner.DeletePreviewMessage(sp.ctx, sp.previewMsgID)
 		}
-		return false
+		return false, nil
 	}
 	if sp.pendingStatus != "" {
 		if statusUpdater, ok := sp.platform.(PreviewStatusUpdater); ok {
 			statusUpdater.SetPreviewStatus(sp.previewMsgID, sp.pendingStatus)
 		}
 	}
-	// Platforms that stream via reply_stream need an explicit done frame when
-	// finish keeps the preview in-place (no separate final Reply/Send).
+	return sp.completeLocked(finalText)
+}
+
+// Updating a preview does not settle a stream that requires a done frame.
+func (sp *streamPreview) completeLocked(finalText string) (bool, error) {
 	if completer, ok := sp.platform.(StreamCompleter); ok {
 		if err := completer.CompleteStream(sp.ctx, sp.previewMsgID, finalText); err != nil {
-			slog.Debug("stream preview finish: CompleteStream failed", "error", err)
+			return false, err
 		}
 	}
-	slog.Debug("stream preview finish: success via UpdateMessage")
-	return true
+	return true, nil
 }
 
 // setStatus updates the card header status of the active preview message.

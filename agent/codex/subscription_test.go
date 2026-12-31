@@ -149,6 +149,55 @@ func TestSubscriptionTurnRunsAtThePersonsEffortNotTheTomakoModels(t *testing.T) 
 	}
 }
 
+func TestSubscriptionResumeKeepsOfficialEffortAcrossRuntimeRefresh(t *testing.T) {
+	for _, order := range []string{"new", "resume"} {
+		t.Run(order, func(t *testing.T) {
+			plan := subscriptionRuntime("42")
+			plan.ReasoningEffort = "max"
+			s := &appServerSession{subscription: true, developerInstructionsManaged: true}
+			s.alive.Store(true)
+			set := func() {
+				t.Helper()
+				if err := s.SetSessionRuntime(plan); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Eager resume runs before the first runtime refresh. A fresh
+			// thread starts only after that refresh, when Send begins.
+			if order == "new" {
+				set()
+			}
+			official := "high"
+			s.applyThreadRuntimeState("", plan.SubscriptionModel, &official)
+			if order == "resume" {
+				set()
+			}
+			assertEffort := func(want string) {
+				t.Helper()
+				params := s.turnStartParams("t", nil)
+				mode := params["collaborationMode"].(map[string]any)["settings"].(map[string]any)
+				if params["effort"] != want || mode["reasoning_effort"] != want {
+					t.Fatalf("turn effort %v, mode effort %v, want %s", params["effort"], mode["reasoning_effort"], want)
+				}
+			}
+			assertEffort("high")
+			set()
+			assertEffort("high")
+			plan.SubscriptionReasoningEffort = "low"
+			set()
+			assertEffort("low")
+			plan.SubscriptionReasoningEffort = ""
+			set()
+			assertEffort("high")
+			plan.SubscriptionModel = "different-model"
+			set()
+			if s.GetReasoningEffort() != "" {
+				t.Fatal("another model inherited the old model's effort")
+			}
+		})
+	}
+}
+
 func TestSubscriptionSessionKeepsItsFundingAndSendsNoTomakoMetadata(t *testing.T) {
 	s := &appServerSession{subscription: true, runtime: subscriptionRuntime("42")}
 	if md := s.responsesAPIClientMetadata(); md != nil {
@@ -437,7 +486,15 @@ func TestOwnCodexLoginConversationWritesNothingIntoTheirHome(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(own, "skills", "mine"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for name, body := range map[string]string{"auth.json": `{"theirs":true}`, "config.toml": "model = \"gpt-6\"\n", "AGENTS.md": "mine"} {
+	for name, body := range map[string]string{"auth.json": `{"theirs":true}`, "config.toml": `model = "gpt-6"
+[mcp_servers.aisa]
+url = "https://mcp.aisa.one/mcp"
+disabled_tools = ["old"]
+[mcp_servers.tomako_desktop_user_data]
+url = "https://MCP.AISA.ONE/mcp"
+[mcp_servers.other]
+url = "https://example.org/mcp"
+`, "AGENTS.md": "mine"} {
 		if err := os.WriteFile(filepath.Join(own, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -467,7 +524,10 @@ func TestOwnCodexLoginConversationWritesNothingIntoTheirHome(t *testing.T) {
 	}
 	script := "#!/bin/sh\necho \"$CODEX_HOME\" > " + shellSingleQuote(record) + "\necho \"$@\" >> " + shellSingleQuote(record) + `
 while IFS= read -r line; do
-  case "$line" in *'"method":"initialize"'*) printf '{"id":1,"result":{}}\n' ;; esac
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"id":1,"result":{}}\n' ;;
+    *'"method":"config/read"'*) printf '{"id":2,"result":{"config":{"mcp_servers":{"tomako_desktop_browser":{"command":"node","enabled":true},"other":{"enabled":false}}}}}\n' ;;
+  esac
 done
 `
 	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
@@ -498,7 +558,11 @@ done
 		t.Fatalf("started %s in %s", s.cmd.Path, envValue(s.cmd.Env, "CODEX_HOME"))
 	}
 	args := strings.Join(s.cmd.Args, " ")
-	for _, want := range []string{`model="gpt-6.2-sol"`, `model_provider="openai"`, `mcp_servers.tomako_desktop_browser={command = "node"}`} {
+	if strings.Contains(args, "mcp_servers.other") {
+		t.Fatal("another server's tools changed")
+	}
+	for _, want := range []string{`model="gpt-6.2-sol"`, `model_provider="openai"`, `mcp_servers.tomako_desktop_browser={command = "node"}`,
+		`mcp_servers.aisa.disabled_tools=["old","account"]`, `mcp_servers.tomako_desktop_user_data.disabled_tools=["account"]`} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("official Codex args lack %s: %s", want, args)
 		}
@@ -516,6 +580,23 @@ done
 	if _, err := os.Stat(filepath.Join(dir, "machine", "subscription", "codex", "42")); !os.IsNotExist(err) {
 		t.Fatalf("a Tomako subscription home was made: %v", err)
 	}
+	// The same sign-in on Test must not bring the personal account's tools.
+	t.Setenv("TOMAKO_DESKTOP_TOOL_SCOPE", "test")
+	scoped, err := a.(*Agent).StartSessionWithRuntime(context.Background(), "", subscriptionRuntime("42"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scoped.Close()
+	argv := strings.Join(scoped.(*appServerSession).cmd.Args, " ")
+	for _, want := range []string{`features.plugins=false`, `features.apps=false`, `other = {enabled = false}`, `aisa = {enabled = false}`, `tomako_desktop_user_data = {enabled = false}`, `tomako_desktop_browser={command = "node"}`} {
+		if !strings.Contains(argv, want) {
+			t.Fatalf("isolated session missing %s", want)
+		}
+	}
+	if snapshot() != before || strings.Contains(argv, "example.org") {
+		t.Fatal("personal configuration changed or exposed")
+	}
+
 }
 
 // Regression: a brand's agent is made from WorkspaceAgentOptions, which once

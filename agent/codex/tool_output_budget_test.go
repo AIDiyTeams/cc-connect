@@ -104,3 +104,47 @@ func TestToolOutputBudget_GatewayModelsShareBudget(t *testing.T) {
 		t.Fatalf("DeepSeek must keep its catalog output policy, got startup budget %d", got)
 	}
 }
+
+func TestSubscriptionProcessReuseIgnoresHelperRoute(t *testing.T) {
+	m, home := subscriptionMachine(t)
+	m.UserCodexHome = home
+	turn := subscriptionRuntime("42")
+	choice := m.subscriptionCodexHome(turn.UserID)
+	if err := os.MkdirAll(choice, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	selectHome := func(value string) {
+		t.Helper()
+		if err := os.WriteFile(choice+".json", []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selectHome(`{"home":"own"}`)
+	s := &appServerSession{subscription: true, localMachine: m, codexHome: home, model: turn.SubscriptionModel, runtime: turn}
+	for _, helper := range []string{"tomako/gpt-6-luna", "tomako/deepseek-v4-flash"} {
+		turn.GatewayModel = helper
+		if !s.SupportsSessionRuntime(turn) {
+			t.Errorf("unchanged subscription restarted for helper %s", helper)
+		}
+	}
+	turn.GatewayModel = ""
+	for name, change := range map[string]func(*core.SessionRuntime){
+		"funding":   func(r *core.SessionRuntime) { r.ModelFunding = "" },
+		"harness":   func(r *core.SessionRuntime) { r.SubscriptionHarness = core.SubscriptionHarnessClaude },
+		"model":     func(r *core.SessionRuntime) { r.SubscriptionModel = "gpt-6.2-astra" },
+		"isolation": func(r *core.SessionRuntime) { r.IsolationKey = "different" },
+		"skills":    func(r *core.SessionRuntime) { r.SkillAllowlist = []string{} },
+		"sealed":    func(r *core.SessionRuntime) { r.Sealed = true },
+		"account":   func(r *core.SessionRuntime) { r.UserID = "43" },
+	} {
+		next := turn
+		change(&next)
+		if s.SupportsSessionRuntime(next) {
+			t.Errorf("reused subscription after changing %s", name)
+		}
+	}
+	selectHome(`{"home":"off"}`)
+	if s.SupportsSessionRuntime(turn) {
+		t.Fatal("a disconnected subscription remained reusable")
+	}
+}

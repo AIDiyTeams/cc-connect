@@ -66,6 +66,9 @@ func userActionQuestion(args map[string]any, local bool, projectDir string) (cor
 		if err != nil || !strings.HasPrefix(value, "https://") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(value, "\\ <>") {
 			return core.UserQuestion{}, fmt.Errorf("provide an absolute HTTPS URL without credentials")
 		}
+		if providerConsole(value) {
+			return core.UserQuestion{}, errProviderConsole
+		}
 	case "desktop_tab":
 		if !local || !desktopPageRef.MatchString(value) {
 			return core.UserQuestion{}, fmt.Errorf("read the page in this Mac's Tomako browser and use its page reference")

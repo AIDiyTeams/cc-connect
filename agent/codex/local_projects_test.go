@@ -71,10 +71,13 @@ func TestDesktopAgentKnowsItsComputer(t *testing.T) {
 		"local_machine_name": "MacBook-Pro", "local_machine_system": "macOS 15.6", "local_computer_control": true,
 	})
 	got := localMachineInstructions(machine, nil, "", "", "")
-	for _, want := range []string{"\"MacBook-Pro\"", "macOS 15.6", "not on a Tomako server", "本机 → 添加项目文件夹", "tomako_desktop_computer", "app_inspect", "app_set_value", "Screen Recording"} {
+	for _, want := range []string{"\"MacBook-Pro\"", "macOS 15.6", "not on a Tomako server", "本机 → 添加项目文件夹", "tomako_desktop_computer", "computer_open_app", "app_inspect", "app_set_value", "Screen Recording"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("desktop instructions lack %q:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "For a named application, start with app_inspect") {
+		t.Fatal("opening a known target should not require inspecting an unrelated current window")
 	}
 
 	// Not managed: the application sent no policy this turn; the machine still describes itself.

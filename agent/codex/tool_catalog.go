@@ -74,6 +74,14 @@ func newSessionToolCatalog(entries ...sessionTool) (sessionToolCatalog, error) {
 	return c, nil
 }
 
+// The official desktop Codex supports deferred functions inside a namespace.
+// Keep coordination top-level: resume and the method catalog inspect its schema.
+const desktopToolNamespace = "tomako"
+
+func (s *appServerSession) supportsDeferredTools() bool {
+	return s.subscription && s.localMachine != nil && s.claudePlan == ""
+}
+
 func (c sessionToolCatalog) schemas(s *appServerSession) []map[string]any {
 	var tools []map[string]any
 	for _, entry := range c.ordered {
@@ -82,6 +90,40 @@ func (c sessionToolCatalog) schemas(s *appServerSession) []map[string]any {
 		}
 	}
 	return tools
+}
+
+// Method projections also use sessionToolCatalog. Only group the built-ins,
+// so each thread sends a single namespace and methods retain their routes.
+func (s *appServerSession) conversationToolSchemas() []map[string]any {
+	all := conversationTools.schemas(s)
+	if !s.supportsDeferredTools() {
+		return all
+	}
+	var tools, deferred []map[string]any
+	for _, schema := range all {
+		if schema["name"] == teamCoordinationToolName {
+			tools = append(tools, schema)
+		} else {
+			schema["deferLoading"] = true
+			deferred = append(deferred, schema)
+		}
+	}
+	if len(deferred) != 0 {
+		tools = append(tools, map[string]any{
+			"type": "namespace", "name": desktopToolNamespace, "tools": deferred,
+			"description": "Tomako conversation tools. Discover the matching tool before use, including images, web research, browser control, forms and user assistance.",
+		})
+	}
+	return tools
+}
+
+// Only the conversation catalog can accept the desktop namespace. Never strip
+// a namespace from an unknown function and pass it to another dispatcher.
+func (c sessionToolCatalog) desktopCall(s *appServerSession, call dynamicToolRequest) bool {
+	_, known := c.byName[call.Tool]
+	return known && call.Tool != teamCoordinationToolName &&
+		call.Namespace == desktopToolNamespace && s.supportsDeferredTools() &&
+		!s.publicResearch() && !s.githubProject()
 }
 
 // A recognized but currently unavailable tool is terminal. It must never

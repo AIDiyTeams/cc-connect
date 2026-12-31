@@ -213,7 +213,7 @@ func (s *appServerSession) baseInstructionsOverride() string {
 		return ""
 	}
 	if s.publicResearch() {
-		// Markers pin the thread's tool shape for resume; see resumedResearchProfileChanged.
+		// Markers pin the thread's tool shape for resume; see resumedToolProfileChanged.
 		base := publicResearchBaseInstructions
 		if s.firstVisitSearch() {
 			base += "\n" + firstVisitSearchMarker

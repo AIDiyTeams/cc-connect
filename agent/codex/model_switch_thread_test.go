@@ -3,11 +3,13 @@ package codex
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -67,7 +69,7 @@ done
 			if err := json.Unmarshal([]byte(line), &request); err != nil {
 				t.Fatal(err)
 			}
-			if request.Method != "account/rateLimits/read" && request.Method != "initialized" && request.Method != "initialize" {
+			if request.Method != "initialized" && request.Method != "initialize" {
 				out = append(out, request)
 			}
 		}
@@ -142,5 +144,14 @@ func TestFailedThreadRebuildIsReportedAndRetried(t *testing.T) {
 		if request.Method == "thread/start" {
 			t.Fatal("a failed rebuild silently started an empty thread")
 		}
+	}
+}
+
+func TestEmployeeTurnExpiredBeforeThreadOpen(t *testing.T) {
+	s := &appServerSession{ctx: t.Context(), runtime: core.SessionRuntime{
+		ChatSessionID: "employee", SchedulingClass: "interactive", TurnDeadline: time.Now().Add(-time.Second),
+	}}
+	if err := s.ensureThreadForSend(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("thread opened after startup budget: %v", err)
 	}
 }

@@ -435,17 +435,16 @@ func localMachineInstructions(machine *localMachine, dirs []string, workingDir, 
 
 	if machine != nil && machine.ComputerControl {
 		b.WriteString("## Operating the computer\n\n")
-		b.WriteString("The tomako_desktop_computer tools operate this Mac. When the user names a product or says \"my X\", first check whether X is an app on this Mac (app_inspect, or computer_open_app when it is not running) before treating it as a website or asking to connect a browser. ")
-		b.WriteString("For a named application, start with app_inspect when available, even when another app is in front. ")
+		b.WriteString("For a simple launch on this Mac, call mcp__tomako_desktop_computer__computer_open_app({name, url?, title?}) directly. Pass an HTTP(S) url for an ordinary link in a named browser. Launch acceptance alone does not verify loading. ")
+		b.WriteString("For work inside an app or a specific tab, window or profile, start with mcp__tomako_desktop_computer__app_inspect({app, window?, title?}). Use a short localized step title. If focus must never change, avoid launches and foreground retries. Check for a local app before treating a product name or \"my X\" as a website. ")
 		b.WriteString("Use the target application's returned control IDs with app_press or app_set_value, app_key for Return, Escape or shortcuts to that app, and app_menu for menu commands such as save. Before reporting a change as done, check the app's own result or the file: a field showing new text is not the change being made. ")
-		b.WriteString("Global mouse and keyboard input is not offered on this computer. Work in the background first; when a step demonstrably did not take effect there, repeat that one step with foreground: true, which brings the window forward for the step and returns the user to their app. Do not ask first and do not start in the foreground. ")
+		b.WriteString("Global mouse and keyboard input is not offered on this computer. Work in the background first; when a step demonstrably did not take effect there and switching is allowed, repeat that one step with foreground: true, which brings the window forward for the step and returns the user to their app. Do not ask first and do not start in the foreground. ")
 		b.WriteString("Files are changed with commands, not through app windows: an edit in a background document window is not saved to disk, and Finder does not rename through its window. Rename, move or edit files in the granted folders with commands, and confirm on disk before reporting it done. ")
 		b.WriteString("When the app ships its own command-line tool for the job (for example inside its bundle), prefer it over operating windows; if it needs a setting turned on in the app, tell the user which setting instead of working around it. ")
 		b.WriteString("Find what the user names inside the target app's own interface. If no item matches exactly, show the closest names you saw there and ask which one they mean (spoken requests often mishear names); do not search the disk, other apps or the web for it. ")
 		b.WriteString("Never read other apps' private data to work around a missing item or control: browser history, cookies, chat or mail stores, keychains. Do not script other apps through System Events or AppleScript. ")
 		b.WriteString("Never type passwords, payment or identity details, and never send, publish, buy or delete anything unless the user asked for exactly that in this conversation. ")
-		b.WriteString("Report the permission actually missing: app controls require Accessibility; desktop screenshots require Screen Recording. ")
-		b.WriteString("Missing Screen Recording only rules out screenshots: keep going with the app controls. When Accessibility is missing, stop and tell the user what to fix. Never bring an app forward with open -a, osascript activate, shortcuts or clicks as a workaround.")
+		b.WriteString("App controls require Accessibility. Screen Recording is optional unless taking screenshots. Never bring an app forward with open -a, osascript activate, shortcuts or clicks as a workaround.")
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

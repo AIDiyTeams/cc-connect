@@ -71,6 +71,9 @@ func browserHelpRequest(arguments map[string]any) (core.InteractionUserAction, c
 		if site == "" || len([]rune(site)) > 120 {
 			return action, core.UserQuestion{}, fmt.Errorf("each site is required and must be at most 120 characters")
 		}
+		if providerConsole(site) {
+			return action, core.UserQuestion{}, errProviderConsole
+		}
 		if !seen[strings.ToLower(site)] {
 			seen[strings.ToLower(site)] = true
 			action.Sites = append(action.Sites, site)

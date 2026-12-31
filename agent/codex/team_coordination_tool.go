@@ -1,13 +1,11 @@
 package codex
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -34,9 +32,6 @@ var teamCoordinationTimeout = 45 * time.Second
 const (
 	teamCoordinationOutputLimit = 256 * 1024
 	teamCoordinationErrorLimit  = 16 * 1024
-	// Codex writes the base instructions and every dynamic tool schema into
-	// the first rollout line; a larger line is treated as unreadable.
-	rolloutSessionMetaLimit = 8 * 1024 * 1024
 )
 
 var (
@@ -307,92 +302,6 @@ func dynamicToolsInclude(params map[string]any, name string) bool {
 		}
 	}
 	return false
-}
-
-func resumedThreadHasTeamTool(rolloutPath string) bool {
-	return rolloutHasDynamicTool(rolloutPath, teamCoordinationToolName) && rolloutToolEnumIncludes(rolloutPath, teamCoordinationToolName, "methodAction", "continue")
-}
-
-// rolloutToolEnumIncludes reports whether the named tool, as the thread restores it, offers a value of one of its
-// arguments. A thread keeps the schema it started with; one from before a value existed is told to use the helper.
-func rolloutToolEnumIncludes(path, name, property, value string) bool {
-	file, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer file.Close()
-	line, err := bufio.NewReader(io.LimitReader(file, rolloutSessionMetaLimit)).ReadBytes('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return false
-	}
-	var entry struct {
-		Payload struct {
-			DynamicTools []struct {
-				Name        string `json:"name"`
-				InputSchema struct {
-					Properties map[string]struct {
-						Enum []any `json:"enum"`
-					} `json:"properties"`
-				} `json:"inputSchema"`
-			} `json:"dynamic_tools"`
-		} `json:"payload"`
-	}
-	if json.Unmarshal(line, &entry) != nil {
-		return false
-	}
-	for _, tool := range entry.Payload.DynamicTools {
-		if tool.Name != name {
-			continue
-		}
-		for _, offered := range tool.InputSchema.Properties[property].Enum {
-			if offered == value {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// rolloutHasDynamicTool reports whether the thread's session metadata, which a
-// resume restores, holds the named top-level function. Unreadable means no.
-func rolloutHasDynamicTool(path, name string) bool {
-	return slices.Contains(rolloutFunctionNames(path), name)
-}
-
-func rolloutFunctionNames(path string) []string {
-	if path == "" {
-		return nil
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer file.Close()
-	line, err := bufio.NewReader(io.LimitReader(file, rolloutSessionMetaLimit)).ReadBytes('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil
-	}
-	var entry struct {
-		Type    string `json:"type"`
-		Payload struct {
-			DynamicTools []struct {
-				Type      string `json:"type"`
-				Name      string `json:"name"`
-				Namespace string `json:"namespace"`
-			} `json:"dynamic_tools"`
-		} `json:"payload"`
-	}
-	if json.Unmarshal(line, &entry) != nil || entry.Type != "session_meta" {
-		return nil
-	}
-	var names []string
-	for _, tool := range entry.Payload.DynamicTools {
-		// Canonical specs say "function"; legacy flat specs have no type and no namespace.
-		if tool.Namespace == "" && (tool.Type == "function" || tool.Type == "") {
-			names = append(names, tool.Name)
-		}
-	}
-	return names
 }
 
 type teamCoordinationHandoff struct {

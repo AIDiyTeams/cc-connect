@@ -166,7 +166,7 @@ func TestNamedMethodResumeKeepsOnlyTopLevelRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.runtime.ImageCapabilityToken = ""
-	s.restoreMethodTools(path)
+	s.restoreMethodTools(readRolloutProfile(path).functions)
 	c := s.methodTools.Load()
 	if c == nil || len(c.ordered) != 1 || c.ordered[0].id != "method.sample_method" {
 		t.Fatalf("unexpected resume bindings: %v", c)
@@ -178,7 +178,7 @@ func TestNamedMethodResumeKeepsOnlyTopLevelRoutes(t *testing.T) {
 	if len(c.schemas(s)) != 1 {
 		t.Fatal("historical route lost when the capability returned")
 	}
-	s.restoreMethodTools(path + ".missing")
+	s.restoreMethodTools(readRolloutProfile(path + ".missing").functions)
 	if s.methodTools.Load() != nil {
 		t.Fatal("reused another thread's declarations")
 	}

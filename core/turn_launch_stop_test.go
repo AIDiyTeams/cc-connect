@@ -425,11 +425,11 @@ func TestResetDuringAgentStartup_DiscardsStartedAgent(t *testing.T) {
 	if inFlight != 0 {
 		t.Fatalf("%d startups still registered", inFlight)
 	}
-	e.startupMuGuard.Lock()
-	locks := len(e.agentStartupLocks)
-	e.startupMuGuard.Unlock()
-	if locks != 0 {
-		t.Fatalf("%d agent startup locks left behind", locks)
+	bridgeStarts.mu.Lock()
+	held := bridgeStarts.busy[startupKey(agent)]
+	bridgeStarts.mu.Unlock()
+	if held {
+		t.Fatal("agent startup slot not released after reset")
 	}
 
 	if next := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, ""); next.agentSession != AgentSession(second) {

@@ -18,7 +18,7 @@ func TestGitHubSetupDisablesLocalTools(t *testing.T) {
 	if len(tools) != 1 || tools[0]["name"] != "tomako_github_project" {
 		t.Fatalf("unexpected tools: %v", tools)
 	}
-	if !s.resumedResearchProfileChanged("", "") {
+	if !s.resumedToolProfileChanged(rolloutProfile{}) {
 		t.Fatal("must not inherit unknown tools")
 	}
 }

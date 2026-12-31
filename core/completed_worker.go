@@ -32,6 +32,6 @@ func (e *Engine) releaseCompletedWorker(key string, session *Session, state *int
 
 	// Nothing owns the worker now. Closing can block, so never do it under a
 	// state or engine lock. Do not clear the session or purge its workspace.
-	e.closeAgentSessionWithTimeout(key, worker)
+	state.closeAgentSessionWithTimeout(key, worker)
 	return true
 }
