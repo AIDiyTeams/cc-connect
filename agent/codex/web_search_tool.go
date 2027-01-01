@@ -105,6 +105,12 @@ func (s *appServerSession) webSearchDynamicTool() map[string]any {
 	}
 }
 
+func (s *appServerSession) isCompetitorMonitorRuntime() bool {
+	s.runtimeMu.RLock()
+	defer s.runtimeMu.RUnlock()
+	return s.runtime.Scene == "competitor_deep_research"
+}
+
 // webSearchScenario derives the provider chain from trusted runtime metadata
 // and the explicit supplement argument.
 func (s *appServerSession) webSearchScenario(supplement bool) webSearchScenario {
@@ -117,6 +123,8 @@ func (s *appServerSession) webSearchScenario(supplement bool) webSearchScenario 
 		return webSearchScenarioFirstVisit
 	case s.publicResearch(), s.isCompetitorDiscoveryRuntime(), s.isIndustryNewsRuntime():
 		return webSearchScenarioResearch
+	case s.isCompetitorMonitorRuntime():
+		return webSearchScenarioMonitor
 	default:
 		return webSearchScenarioConversation
 	}
@@ -288,6 +296,14 @@ func (s *appServerSession) searchProviders(entry, query string, limit int, suppl
 		return webSearchLookup{}, fmt.Errorf("query must be at most %d characters; write a shorter, focused query", webSearchQueryLimit(chain[0]))
 	}
 	key := strings.Join(accepted, ",") + ":" + webSearchCacheKey(query, limit)
+	watch := s.watchRun(entry, supplement)
+	if watch != nil {
+		if accepted[0] != webSearchProviderDeepSeek {
+			return webSearchLookup{}, errors.New("watch comparison requires the default DeepSeek provider")
+		}
+		accepted = accepted[:1]
+		key = "watch-comparison:" + watch.trial.runtime.TaskID + ":" + key
+	}
 	trial := s.firstVisitTrial(supplement)
 	if trial != nil {
 		key = "first-visit-trial:" + trial.scope + ":" + webSearchCacheKey(query, limit)
@@ -330,6 +346,12 @@ func (s *appServerSession) searchProviders(entry, query string, limit int, suppl
 			record.costUSD = webSearchAttemptCost(config, provider, record.status)
 			s.recordWebSearchAttempt(record)
 			slog.Warn("codex: web search attempt failed", "provider", provider, "category", string(attempt.category), "error", attempt.message)
+			if watch != nil {
+				if extra := s.watchSupplement(watch, record, nil, limit); extra != nil && len(extra.Items) > 0 {
+					rememberWebSearch(key, webSearchCacheEntry{provider: "watch-supplement", response: *extra, at: time.Now()})
+					return webSearchLookup{response: extra, provider: "watch-supplement"}, nil
+				}
+			}
 			failures = append(failures, attempt.message)
 			if !attempt.retryable() {
 				break
@@ -343,7 +365,14 @@ func (s *appServerSession) searchProviders(entry, query string, limit int, suppl
 		}
 		record.costUSD = webSearchAttemptCost(config, provider, record.status)
 		s.recordWebSearchAttempt(record)
-		if record.results > 0 {
+		if watch != nil {
+			combined := s.watchSupplement(watch, record, response, limit)
+			if combined != response {
+				provider = "deepseek+watch-" + watch.Arm
+			}
+			response = combined
+		}
+		if len(response.Items) > 0 {
 			rememberWebSearch(key, webSearchCacheEntry{provider: provider, response: *response, at: time.Now()})
 			return webSearchLookup{response: response, provider: provider}, nil
 		}

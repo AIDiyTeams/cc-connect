@@ -56,6 +56,8 @@ func webSearchAttemptCost(config webSearchConfig, provider string, status webSea
 		price, configured = webSearchListPrices[provider]
 	}
 	switch {
+	case status == webSearchStatusEmpty && configured && (provider == trialOfficial || provider == trialFast):
+		return &price
 	case status == webSearchStatusSucceeded && configured:
 		return &price
 	case provider == webSearchProviderDeepSeek && status != webSearchStatusSucceeded:
@@ -137,6 +139,10 @@ func (s *appServerSession) webSearchAttempt(config webSearchConfig, provider, qu
 		return deepSeekSearchAttempt(s.ctx, config, query, limit)
 	case webSearchProviderBrave:
 		return braveSearchAttempt(s.ctx, config, query, limit)
+	case trialOfficial:
+		return officialSerperRequest(s.ctx, query, limit, config.SerperKey)
+	case trialFast:
+		return officialFastRequest(s.ctx, query, limit, config.FastKey)
 	case webSearchProviderAIsa:
 		return s.supplementFirstVisitSearch(query, limit)
 	default:
@@ -148,7 +154,7 @@ func (s *appServerSession) webSearchAttempt(config webSearchConfig, provider, qu
 // attempt error that lets the caller try the next provider.
 func sendWebSearchRequest(ctx, parent context.Context, request *http.Request, provider string) ([]byte, int, error) {
 	client := http.DefaultClient
-	if provider == trialOfficial {
+	if provider == trialOfficial || provider == trialFast {
 		// A custom API-key header must never follow a redirect.
 		scoped := *client
 		scoped.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

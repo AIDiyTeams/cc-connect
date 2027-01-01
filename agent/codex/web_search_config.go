@@ -29,6 +29,7 @@ type webSearchScenario string
 
 const (
 	webSearchScenarioConversation         webSearchScenario = "conversation"
+	webSearchScenarioMonitor              webSearchScenario = "competitor_monitor"
 	webSearchScenarioResearch             webSearchScenario = "research"
 	webSearchScenarioFirstVisit           webSearchScenario = "first_visit"
 	webSearchScenarioFirstVisitSupplement webSearchScenario = "first_visit_supplement"
@@ -67,6 +68,8 @@ type webSearchConfig struct {
 	Token       string
 	GatewayID   string
 	BraveKey    string
+	SerperKey   string
+	FastKey     string
 	// Chains are tried in order: a later provider answers only when an
 	// earlier one fails or finds nothing.
 	Chains map[webSearchScenario][]string
@@ -77,7 +80,7 @@ type webSearchConfig struct {
 // cloudflareRouted reports whether provider is reached through Cloudflare's Web
 // Search API (exa, linkup and the other providers Cloudflare offers).
 func cloudflareRouted(provider string) bool {
-	return provider != webSearchProviderDeepSeek && provider != webSearchProviderBrave && provider != webSearchProviderAIsa
+	return provider != webSearchProviderDeepSeek && provider != webSearchProviderBrave && provider != webSearchProviderAIsa && provider != trialOfficial && provider != trialFast
 }
 
 // hasCredentials reports whether the configuration can call provider. AIsa uses
@@ -88,6 +91,10 @@ func (c webSearchConfig) hasCredentials(provider string) bool {
 		return c.DeepSeekKey != ""
 	case webSearchProviderBrave:
 		return c.BraveKey != ""
+	case trialOfficial:
+		return c.SerperKey != ""
+	case trialFast:
+		return c.FastKey != ""
 	case webSearchProviderAIsa:
 		return true
 	default:
@@ -98,6 +105,10 @@ func (c webSearchConfig) hasCredentials(provider string) bool {
 func (c webSearchConfig) chain(scenario webSearchScenario) []string {
 	if chain := c.Chains[scenario]; len(chain) > 0 {
 		return chain
+	}
+	// Without an explicit monitor override inherit the previous conversation chain.
+	if scenario == webSearchScenarioMonitor {
+		return c.chain(webSearchScenarioConversation)
 	}
 	return webSearchDefaultChains[scenario]
 }
@@ -165,6 +176,8 @@ func loadWebSearchConfig() (webSearchConfig, error) {
 		Token:       values["CLOUDFLARE_API_TOKEN"],
 		GatewayID:   values["CLOUDFLARE_AI_GATEWAY_ID"],
 		BraveKey:    values["BRAVE_API_KEY"],
+		SerperKey:   values["SERPER_API_KEY"],
+		FastKey:     values["PERPLEXITY_API_KEY"],
 		Chains:      map[webSearchScenario][]string{},
 		Prices:      map[string]float64{},
 	}
@@ -179,6 +192,9 @@ func loadWebSearchConfig() (webSearchConfig, error) {
 			slog.Warn("codex: WEB_SEARCH_PROVIDERS is no longer read; set SEARCH_PROVIDERS to change the provider order",
 				"ignored", legacy)
 		})
+	}
+	if chain := parseWebSearchChain(values["SEARCH_PROVIDERS_COMPETITOR_MONITOR"]); len(chain) > 0 {
+		config.Chains[webSearchScenarioMonitor] = chain
 	}
 	shared := parseWebSearchChain(values["SEARCH_PROVIDERS"])
 	for _, scenario := range webSearchScenarios {
@@ -199,7 +215,7 @@ func loadWebSearchConfig() (webSearchConfig, error) {
 		if err != nil || price < 0 {
 			return webSearchConfig{}, fmt.Errorf("web search configuration: %s must be a non-negative number", key)
 		}
-		config.Prices[strings.ToLower(provider)] = price
+		config.Prices[strings.ReplaceAll(strings.ToLower(provider), "_", "-")] = price
 	}
 	return config, nil
 }

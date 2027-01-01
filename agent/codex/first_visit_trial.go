@@ -232,6 +232,10 @@ func (t *firstVisitTrial) fastTrialSearch(parent context.Context, query string, 
 	if err != nil || !bytes.HasPrefix(key, []byte("pplx-")) {
 		return nil, attemptError(trialFast, webSearchNotConfigured, 0, "temporary Fast access unavailable")
 	}
+	return officialFastRequest(parent, query, limit, strings.TrimSpace(string(key)))
+}
+
+func officialFastRequest(parent context.Context, query string, limit int, key string) (*webSearchResponse, error) {
 	body, err := json.Marshal(map[string]any{"query": query, "search_type": "fast", "max_results": 10})
 	if err != nil {
 		return nil, err
@@ -242,7 +246,7 @@ func (t *firstVisitTrial) fastTrialSearch(parent context.Context, query string, 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(key)))
+	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
 	raw, status, err := sendWebSearchRequest(ctx, parent, req, trialFast)
 	if err != nil {
